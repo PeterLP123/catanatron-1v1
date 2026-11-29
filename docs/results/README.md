@@ -102,6 +102,13 @@ Published corrected evidence:
   leaf reached 120/400 wins versus run 55's 119/400 against F, paired +0.25 points
   with 95% interval [-1.75, +2.25]. It is not retained; the conditional final battery
   was skipped. [Specification and complete decision](../experiments/57-own-hand-puct.md).
+- [`67-p-distill-8300g-768-ppo-final.json`](67-p-distill-8300g-768-ppo-final.json): **accepted**
+  pure neural champion (`768×768` ReLU MLP, `public_derived` features, distilled from 8,300
+  `P,P` + 2-round `P`-DAgger games and fine-tuned with 409.6k fixed-ReLU PPO steps; zero
+  search at inference). On locked `final` round 20 (`n=200` per opponent, Wilson lower-bound
+  gates), it passed all 4/4 gates (`R/W/VP = 200/200` each, `F = 136/200 = 68.0%`, 95% CI
+  `[61.2%, 74.1%]`, `+2.19` VP, seats `68%/68%`, weighted score `0.818`) and beat `M:200`
+  `20/20` (`100.0%`, `+10.20` VP).
 
 Pre-2026-07-12 reports remain provisional and must be re-evaluated; do not
 hand-author JSON here to preserve a legacy number.

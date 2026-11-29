@@ -614,6 +614,30 @@ On **locked `final` round 19**, the selected pure neural policy `T:runs/66-p-dis
 - `M:200` (`n=20`): **`17/20` (`85.0%`, 95% CI `[64.0%, 94.8%]`, `+7.95` VP, seats `90%/80%`)** — PASS (Wilson LB `64.0%`)
 - Head-to-head vs prior retained PUCT champion Run-55 `N:` (`dev` round 83, `n=50`): **`39/50` (`78.0%`, 95% CI `[64.8%, 87.2%]`, `+3.40` VP, seats `72%/84%`)**
 
+Run `67` scaled the pure neural policy (`public_derived`, zero search at inference) to
+**8,300 games (`1,195,574` genuine choice rows across 106 shards)**: `6,200 P,P` games +
+`900` Round-1 `P`-DAgger games + `1,200` Round-2 `P`-DAgger games (`800` vs `F` + `400` vs
+`P` from `bc_all_4100g_w1`, `111,759` rows), increased network capacity to **`768×768`**
+(`1,348,940` parameters), and ran **409,600-step fixed-ReLU PPO** (`f_heavy` curriculum,
+`32.8k` critic warmup, `bc_anchor_coef=0.08`, `lr=3e-5`, `explained_variance` up to `0.949`).
+On `dev` round 84 (`n=200` vs `F`), widening capacity from `512×512` to `768×768` on the
+identical 1.2M-row dataset lifted win rate by **+8.0 points** (`135/200 = 67.5%`, `+1.78` VP,
+test top-1 `73.55%`, top-3 `93.22%`, test loss `0.7385` vs `512×512`'s `119/200 = 59.5%`).
+On `dev` round 85 (`n=200` vs `F`), `ppo_from_8300g_768` beat its `bc_8300g_768` parent
+(`133/200 = 66.5%`, `+2.25` VP, seats `66%/67%` vs `131/200 = 65.5%`, `+1.97` VP).
+
+On **locked `final` round 20** with strict **Wilson lower-bound gates**, the pure neural
+champion `L:runs/67-neural-lb-push/ppo_from_8300g_768/colonist_maskable_ppo.zip`
+(SHA-256 `63761470ad24`, published at
+[`docs/results/67-p-distill-8300g-768-ppo-final.json`](results/67-p-distill-8300g-768-ppo-final.json))
+became the **first pure neural policy (zero search at inference) to pass all 4/4 strict
+Wilson lower-bound gates** (weighted score **`0.818`**):
+- `R / W / VP` (`n=200` each): **`200/200` (`100.0%`, `+12.70` VP) / `200/200` (`100.0%`, `+12.53` VP) / `200/200` (`100.0%`, `+12.35` VP)** — PASS (Wilson LB `98.1%`)
+- **`F` (`n=200`):** **`136/200` (`68.0%`, 95% CI `[61.2%, 74.1%]`, `+2.19` VP, seats `68%/68%`)** — **PASS** (Wilson LB `61.2% >= 52%`, **+9.2 pts** above the strict lower-bound gate; **2×** Run 32's `~34%` pure neural baseline)
+- **`M:200` (`n=20`):** **`20/20` (`100.0%`, 95% CI `[83.9%, 100.0%]`, `+10.20` VP, seats `100%/100%`)** — **PASS** (Wilson LB `83.9%`)
+- `AB:2` (`n=20`): `9/20` (`45.0%`, 95% CI `[25.8%, 65.8%]`, `-1.25` VP, seats `60%/30%`)
+- Head-to-head vs prior retained PUCT champion Run-55 `N:` (`dev` round 86, `n=50`): **`43/50` (`86.0%`, 95% CI `[73.8%, 93.0%]`, `+4.32` VP, seats `88%/84%`)**
+
 ## Record a corrected result
 
 ```bash
