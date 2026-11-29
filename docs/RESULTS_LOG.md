@@ -246,6 +246,10 @@ The historical runs motivate tests but do not prove a root cause:
 | 2026-08-30 | `55-visible-public-f-puct-s20260830` | manifest `36e4707e7621` | `promotion` / `final` round 15 | Retained playable wrapper; 35.75% vs 32.25% `F`, paired +3.5 points (95% CI +0.25 to +6.75), VP diff +0.525; final R/W/VP/F 96/98/100/38% | [`55-visible-public-f-puct-final.json`](results/55-visible-public-f-puct-final.json); paired report `ed18d345c2eb` |
 | 2026-08-30 | `56-visible-public-chance-puct-s20260830` | manifest `7d22c13caa7f` | `promotion` round 16 | Rejected; public dice/dev-card chance search passed 12/12 operational gates and dev, then scored 34.50% vs 32.25% `F`, paired +2.25 points (95% CI -0.25 to +4.75), VP diff +0.3525; final skipped | [`candidate`](results/56-visible-public-chance-puct-r16-candidate.json) / [`parent`](results/56-visible-public-chance-puct-r16-parent.json); paired report `1cbdb86b3081` |
 | 2026-09-04 | `57-own-hand-public-f-s20260904` | manifest `e2fb8e57e211` | `promotion` round 17 | Not retained; own-hand construction readiness passed its operational and pilot gates, but fresh confirmation was 30.0% vs run 55 at 29.75% `F`, paired +0.25 points (95% CI -1.75 to +2.25), VP diff -0.0325; final skipped | [`candidate`](results/57-own-hand-puct-r17-candidate.json) / [`parent`](results/57-own-hand-puct-r17-parent.json); paired report `d53cb47f6889` |
+| 2026-11-29 | `59-ppo-relu-critic-warmup-s101` | ReLU PPO from run 32 | `dev` round 61 / fast | Retention bug fixed (`activation_fn=nn.ReLU` + critic warmup); zero collapse (`R/W/VP/F` 100/100/100/38% fast); 200g paired dev vs run 32 was 30.5% vs 34.5% (`-4.0%`, CI `[-11.5%, +3.5%]`) | Local run artifacts |
+| 2026-11-29 | `61-colonist-planner-v2` (`P`) | Classical/search (`P`) | `final` round 18 | **Passed all 4 lower-bound gates**; `R/W/VP/F` = `100/100/100/92.0%` (F Wilson LB `81.2%`, VP diff `+5.98`, seats `96%/88%`), `AB:2` `95.0%` (19/20, `+6.55` VP); dev `96.0%` (48/50) vs run-55 `N:` and `60.0%` (60/100) vs V1 | Local `runs/61-colonist-planner-v2/final_fast_r18.json` |
+| 2026-11-29 | `62-colonist-planner-v3` | Opt-in lookahead | `dev` round 66 | Rejected as default; 1-opponent-turn lookahead lost 44/100 (`-0.85` VP) vs V2 (`P:10:4:1:1:0`); kept opt-in (`opponent_lookahead=False` default) | Local `runs/62-colonist-planner-v3/direct_v3_vs_v2_n100_r66.json` |
+| 2026-11-29 | `63-p-distill-public-derived` | `public_derived` BC + PPO | `dev` round 67 / fast | End-to-end pilot from 200 `P,P` games (31,663 rows): BC `R/W/VP/F` = `98/96/90/8%` -> 82k fixed-ReLU PPO `98/94/94/12%` (weighted `0.472 -> 0.494`); needs larger `P` corpus + longer RL | Local `runs/63-p-distill-public-derived/` |
 | 2026-07-16 | `20-hard-bc-actual-s101` | `2f4ab72a895a` | `final` | Rejected; 0/4 gates, `F` 0%, weighted score 0.3315 | [`20-hard-bc-actual-s101.json`](results/20-hard-bc-actual-s101.json) |
 | 2026-07-17 | `22-hybrid-bc-raw-f-final` | `886f5b374011` | `final` | Rejected F gate; 24% wins, -2.50 VP difference | [`22-hybrid-bc-raw-f-final.json`](results/22-hybrid-bc-raw-f-final.json) |
 | 2026-07-17 | `23-hybrid-bc-full-final` | `886f5b374011` | `final` | Rejected F gate; R/W/VP 100/98/100%, F 24%, weighted score 0.5733 | UCL run artifact |
@@ -530,6 +534,40 @@ No confirmation, final battery, distillation corpus or training followed; locked
 promotion/final round 18 remain unconsumed. Candidate-manifest and paired-report
 SHA-256 values are `b7efc26e78be` and `1b16dabbddf0`. No compact promotion/final
 artifact is published for this development-only result.
+
+Run `59` uncovered and fixed a silent BC-to-PPO warm-start bug that affected every prior
+PPO warm-start run (`24`, `25`, `31`, `v2_ppo_fheavy`): `build_mlp_layers` used `nn.ReLU`,
+while `examples/colonist_1v1_train.py` omitted `activation_fn` so SB3 defaulted to `nn.Tanh`,
+dropping step-0 legal-action agreement from 100.0% to 52.5% (max logit error 48.79) and
+freezing the corrupted Tanh logits as the KL anchor. Adding `activation_fn=nn.ReLU`,
+atomic activation and logit-equivalence checks in `warmstart_bc_into_maskable_ppo`,
+critic-only warmup (`critic_warmup_steps=16384`), and the `f_heavy` curriculum eliminated
+the 10k retention collapse (`explained_variance` reached `0.916`, zero retention stops,
+50-game fast battery `R/W/VP/F = 100/100/100/38%`). On 200 paired dev round-61 games vs
+run 32, 41k actor steps scored 30.5% vs 34.5% (`-4.0%`, 95% CI `[-11.5%, +3.5%]`), showing
+clean retention and that meaningful RL gains require a longer scale run.
+
+Runs `60`–`62` built and validated `ColonistPlannerPlayer` (`P`), a hidden-information-safe
+Colonist 1v1 planner (`colonist_planner.py` + `public_belief.py`) with a VP-calibrated 1v1
+leaf (ports, `discard_limit=9` weighted by balanced-dice `P(7)`, Road/Army race, own actual
+VPs), multi-step deterministic same-turn beam search with transposition deduplication,
+4-ply snake-draft alpha-beta opening minimax, and a Colonist-faithful public opponent card
+counter (exact before opponent 7-discards, deliberately ignoring opponent discard identities).
+Step A (V1, `P:10:4:0:0`) scored 89/100 vs `F` (`+4.95` VP) and 300/300 vs `R/W/VP` on dev
+round 62. V2 (`P`, adding opening minimax + public card counter) beat V1 60/100 (`60.0%`,
+95% CI `[50.2%, 69.1%]`, `+1.55` VP) on dev round 63, beat `F` 91/100 (`+5.85` VP) on dev
+round 64, and beat the retained run-55 `N:` wrapper 48/50 (`96.0%`, `+7.38` VP) on dev
+round 65. Experimental V3 (`opponent_lookahead=True`) lost 44/100 (`-0.85` VP) to V2 on dev
+round 66 and was kept opt-in (`opponent_lookahead=False` default). On locked `final` round 18
+with Wilson lower-bound gates, `P` (V2) passed all 4 gates: `R/W/VP/F = 100/100/100/92.0%`
+(`46/50` vs `F`, 95% CI `[81.2%, 96.8%]`, `+5.98` VP, seats `96%/88%`, weighted score `0.915`),
+plus `19/20` (`95.0%`, `+6.55` VP) vs `AB:2`.
+
+Run `63` ran a small end-to-end neural distillation pilot from 200 `P,P` games (31,663 choice
+rows, `public_derived` features). Legal-CE BC reached `57.75%` test top-1 (`82.1%` top-3)
+and `R/W/VP/F = 98/96/90/8%` (weighted `0.472`), and 82k fixed-ReLU PPO steps lifted it
+cleanly to `98/94/94/12%` (weighted `0.494`, zero forgetting), validating the full
+`P` → `public_derived` BC → ReLU PPO pipeline for larger-scale training.
 
 ## Record a corrected result
 

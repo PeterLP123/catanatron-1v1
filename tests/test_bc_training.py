@@ -793,6 +793,50 @@ def test_bc_warmstart_is_full_and_atomic_on_failure():
     assert torch.equal(before, policy.mlp_extractor.policy_net[0].weight)
 
 
+def test_bc_warmstart_rejects_tanh_activation_and_matches_relu_sb3_logits():
+    from gymnasium import spaces
+    from sb3_contrib.common.maskable.policies import MaskableActorCriticPolicy
+    from torch import nn
+
+    from catanatron.gym.colonist_training import build_mlp_layers
+
+    obs_space = spaces.Box(low=-10.0, high=10.0, shape=(8,), dtype=np.float32)
+    act_space = spaces.Discrete(5)
+    bc_net = build_mlp_layers(8, 5, (16, 16))
+    bc_state = bc_net.state_dict()
+
+    tanh_policy = MaskableActorCriticPolicy(
+        obs_space,
+        act_space,
+        lr_schedule=lambda _: 1e-4,
+        net_arch={"pi": [16, 16], "vf": [16, 16]},
+    )
+    before = tanh_policy.mlp_extractor.policy_net[0].weight.detach().clone()
+    with pytest.raises(ValueError, match="activation mismatch"):
+        warmstart_bc_into_maskable_ppo(tanh_policy, bc_state)
+    assert torch.equal(before, tanh_policy.mlp_extractor.policy_net[0].weight)
+
+    relu_policy = MaskableActorCriticPolicy(
+        obs_space,
+        act_space,
+        lr_schedule=lambda _: 1e-4,
+        net_arch={"pi": [16, 16], "vf": [16, 16]},
+        activation_fn=nn.ReLU,
+    )
+    assert warmstart_bc_into_maskable_ppo(relu_policy, bc_state) == 6
+    sample = torch.randn(4, 8)
+    with torch.no_grad():
+        bc_logits = bc_net(sample)
+        ppo_raw_logits = relu_policy.action_net(
+            relu_policy.mlp_extractor.forward_actor(sample)
+        )
+        ppo_log_probs = relu_policy.get_distribution(sample).distribution.logits
+    assert torch.allclose(bc_logits, ppo_raw_logits, atol=1e-6)
+    assert torch.allclose(
+        torch.log_softmax(bc_logits, dim=-1), ppo_log_probs, atol=1e-6
+    )
+
+
 def test_bc_warmstart_rejects_schema_mismatch_before_copy():
     from torch import nn
 

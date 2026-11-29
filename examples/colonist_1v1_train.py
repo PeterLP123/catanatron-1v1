@@ -49,6 +49,7 @@ from catanatron.gym.colonist_rewards import (
     make_colonist_shaped_reward,
 )
 from catanatron.gym.colonist_training import (
+    CURRICULUM_PRESETS,
     CheckpointLeague,
     MODEL_REGISTRY_NAME,
     TRAINING_PRESETS,
@@ -157,6 +158,11 @@ def effective_ppo_config(model: Any) -> dict[str, Any]:
         for module in model.policy.mlp_extractor.policy_net
         if isinstance(module, nn.Linear)
     ]
+    activation_modules = [
+        type(module).__name__.lower()
+        for module in model.policy.mlp_extractor.policy_net
+        if not isinstance(module, nn.Linear)
+    ]
     return {
         "learning_rate": _schedule_value(
             getattr(model, "lr_schedule", model.learning_rate)
@@ -170,6 +176,8 @@ def effective_ppo_config(model: Any) -> dict[str, Any]:
         "clip_range": _schedule_value(model.clip_range),
         "vf_coef": float(model.vf_coef),
         "max_grad_norm": float(model.max_grad_norm),
+        "critic_warmup_steps": int(getattr(model, "critic_warmup_steps", 0)),
+        "activation": activation_modules[0] if activation_modules else None,
         "hidden": policy_layers,
     }
 
@@ -674,6 +682,15 @@ def main(argv: list[str] | None = None) -> None:
     checkpoint_group.add_argument("--resume-checkpoint", type=Path, default=None)
     p.add_argument("--hidden", type=int, nargs=2, default=(512, 512))
     p.add_argument(
+        "--activation",
+        choices=("relu", "tanh"),
+        default="relu",
+        help=(
+            "MLP hidden activation function (default: relu, matching Torch BC "
+            "checkpoints)."
+        ),
+    )
+    p.add_argument(
         "--feature-profile",
         choices=("raw", "public_derived"),
         default="raw",
@@ -701,6 +718,15 @@ def main(argv: list[str] | None = None) -> None:
         help="Forward-KL weight that retains the frozen BC actor over legal actions.",
     )
     p.add_argument(
+        "--critic-warmup-steps",
+        type=int,
+        default=0,
+        help=(
+            "Train only the value network for rollouts up to this timestep "
+            "before updating the actor (useful after BC warm-start)."
+        ),
+    )
+    p.add_argument(
         "--retention-min-f-win-rate",
         type=float,
         default=None,
@@ -726,7 +752,7 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--league-size", type=int, default=8)
     p.add_argument(
         "--curriculum",
-        choices=["none", *sorted(["balanced", "strong", "self_play"])],
+        choices=["none", *sorted(CURRICULUM_PRESETS)],
         default="balanced",
     )
     p.add_argument(
@@ -793,6 +819,10 @@ def main(argv: list[str] | None = None) -> None:
         p.error("--bc-anchor-coef must be non-negative")
     if args.bc_anchor_coef > 0 and args.bc_checkpoint is None:
         p.error("--bc-anchor-coef requires --bc-checkpoint")
+    if args.critic_warmup_steps < 0:
+        p.error("--critic-warmup-steps must be non-negative")
+    if args.bc_checkpoint is not None and args.activation != "relu":
+        p.error("--bc-checkpoint requires --activation relu to match Torch BC MLPs")
     if (
         args.retention_min_f_win_rate is not None
         and not 0 <= args.retention_min_f_win_rate <= 1
@@ -837,9 +867,11 @@ def main(argv: list[str] | None = None) -> None:
         "teacher_codes": args.teacher_codes,
         "hidden_requested": list(args.hidden),
         "hidden": None,
+        "activation_requested": args.activation,
         "feature_profile": args.feature_profile,
         "human_visible_obs": args.human_visible_obs,
         "bc_anchor_coef": args.bc_anchor_coef,
+        "critic_warmup_steps": args.critic_warmup_steps,
         "retention": {
             "min_f_win_rate": args.retention_min_f_win_rate,
             "require_weak_gates": args.retention_require_weak_gates,
@@ -855,6 +887,8 @@ def main(argv: list[str] | None = None) -> None:
             "clip_range": args.clip_range,
             "vf_coef": args.vf_coef,
             "max_grad_norm": args.max_grad_norm,
+            "critic_warmup_steps": args.critic_warmup_steps,
+            "activation": args.activation,
         },
         "ppo": None,
         "vec_env_requested": args.vec_env,
@@ -899,8 +933,14 @@ def main(argv: list[str] | None = None) -> None:
         else colonist_shaped_reward
     )
 
+    from torch import nn
+
+    activation_cls = nn.ReLU if args.activation == "relu" else nn.Tanh
     hidden = list(args.hidden)
-    policy_kwargs = dict(net_arch=dict(pi=hidden, vf=hidden))
+    policy_kwargs = dict(
+        net_arch=dict(pi=hidden, vf=hidden),
+        activation_fn=activation_cls,
+    )
     curriculum = (
         None if args.curriculum == "none" else curriculum_from_name(args.curriculum)
     )
@@ -1065,6 +1105,7 @@ def main(argv: list[str] | None = None) -> None:
             vf_coef=args.vf_coef,
             max_grad_norm=args.max_grad_norm,
             bc_anchor_coef=args.bc_anchor_coef,
+            critic_warmup_steps=args.critic_warmup_steps,
             tensorboard_log=str(args.run_dir / "tb") if args.tensorboard else None,
         )
     model.catanatron_model_schema = model_schema

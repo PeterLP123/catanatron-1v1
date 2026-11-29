@@ -45,10 +45,19 @@ def legal_action_forward_kl(
 class AnchoredMaskablePPO(MaskablePPO):
     """MaskablePPO whose actor stays close to a frozen reference policy."""
 
-    def __init__(self, *args: Any, bc_anchor_coef: float = 0.0, **kwargs: Any):
+    def __init__(
+        self,
+        *args: Any,
+        bc_anchor_coef: float = 0.0,
+        critic_warmup_steps: int = 0,
+        **kwargs: Any,
+    ):
         if bc_anchor_coef < 0:
             raise ValueError("bc_anchor_coef must be non-negative")
+        if critic_warmup_steps < 0:
+            raise ValueError("critic_warmup_steps must be non-negative")
         self.bc_anchor_coef = float(bc_anchor_coef)
+        self.critic_warmup_steps = int(critic_warmup_steps)
         self.anchor_policy = None
         super().__init__(*args, **kwargs)
 
@@ -98,10 +107,38 @@ class AnchoredMaskablePPO(MaskablePPO):
         continue_training = True
         loss = th.zeros((), device=self.device)
         approx_kl_divs: list[np.ndarray] = []
+        critic_warmup_active = (
+            self.critic_warmup_steps > 0
+            and int(self.num_timesteps) <= self.critic_warmup_steps
+        )
 
         for epoch in range(self.n_epochs):
             approx_kl_divs = []
             for rollout_data in self.rollout_buffer.get(self.batch_size):
+                if critic_warmup_active:
+                    values = self.policy.predict_values(
+                        rollout_data.observations
+                    ).flatten()
+                    if self.clip_range_vf is None:
+                        values_pred = values
+                    else:
+                        values_pred = rollout_data.old_values + th.clamp(
+                            values - rollout_data.old_values,
+                            -clip_range_vf,
+                            clip_range_vf,
+                        )
+                    value_loss = F.mse_loss(rollout_data.returns, values_pred)
+                    value_losses.append(value_loss.item())
+                    loss = self.vf_coef * value_loss
+
+                    self.policy.optimizer.zero_grad()
+                    loss.backward()
+                    th.nn.utils.clip_grad_norm_(
+                        self.policy.parameters(), self.max_grad_norm
+                    )
+                    self.policy.optimizer.step()
+                    continue
+
                 actions = rollout_data.actions
                 if isinstance(self.action_space, spaces.Discrete):
                     actions = actions.long().flatten()
@@ -188,11 +225,16 @@ class AnchoredMaskablePPO(MaskablePPO):
         explained_var = explained_variance(
             self.rollout_buffer.values.flatten(), self.rollout_buffer.returns.flatten()
         )
-        self.logger.record("train/entropy_loss", np.mean(entropy_losses))
-        self.logger.record("train/policy_gradient_loss", np.mean(pg_losses))
+        self.logger.record("train/critic_warmup_active", float(critic_warmup_active))
+        if entropy_losses:
+            self.logger.record("train/entropy_loss", np.mean(entropy_losses))
+        if pg_losses:
+            self.logger.record("train/policy_gradient_loss", np.mean(pg_losses))
         self.logger.record("train/value_loss", np.mean(value_losses))
-        self.logger.record("train/approx_kl", np.mean(approx_kl_divs))
-        self.logger.record("train/clip_fraction", np.mean(clip_fractions))
+        if approx_kl_divs:
+            self.logger.record("train/approx_kl", np.mean(approx_kl_divs))
+        if clip_fractions:
+            self.logger.record("train/clip_fraction", np.mean(clip_fractions))
         self.logger.record("train/loss", loss.item())
         self.logger.record("train/explained_variance", explained_var)
         self.logger.record("train/n_updates", self._n_updates, exclude="tensorboard")

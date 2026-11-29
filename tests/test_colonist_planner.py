@@ -1,0 +1,297 @@
+from __future__ import annotations
+
+import pytest
+
+from catanatron.cli.cli_players import CLI_PLAYERS, parse_cli_string
+from catanatron.colonist_1v1 import create_colonist_1v1_game
+from catanatron.models.enums import (
+    DEVELOPMENT_CARDS,
+    RESOURCES,
+    Action,
+    ActionPrompt,
+    ActionType,
+)
+from catanatron.models.player import Color
+from catanatron.players.colonist_planner import (
+    ColonistPlannerPlayer,
+    colonist_1v1_leaf_value,
+)
+from catanatron.players.value import ValueFunctionPlayer
+from catanatron.state_functions import player_key
+
+
+def _advance_past_setup(seed: int = 101):
+    p0 = ColonistPlannerPlayer(Color.BLUE)
+    p1 = ValueFunctionPlayer(Color.RED)
+    game = create_colonist_1v1_game([p0, p1], seed=seed)
+    while game.state.is_initial_build_phase and game.winning_color() is None:
+        game.play_tick()
+    return game, p0, p1
+
+
+def _scramble_hidden_opponent_state(game, opp_color: Color, variant: int) -> None:
+    """Mutate opponent hidden hand mix, hidden dev types, hidden VPs, and deck order
+    while keeping every public counter identical."""
+    state = game.state
+    opp_key = player_key(state, opp_color)
+
+    # 1. Scramble opponent's resource mix while keeping total cards == 8.
+    for resource in RESOURCES:
+        state.player_state[f"{opp_key}_{resource}_IN_HAND"] = 0
+    if variant == 0:
+        state.player_state[f"{opp_key}_WOOD_IN_HAND"] = 8
+    else:
+        state.player_state[f"{opp_key}_ORE_IN_HAND"] = 5
+        state.player_state[f"{opp_key}_WHEAT_IN_HAND"] = 3
+
+    # 2. Scramble opponent's hidden dev cards (keeping total dev count == 2 and
+    # public VPs identical, while changing opponent's hidden ACTUAL_VICTORY_POINTS).
+    for card in DEVELOPMENT_CARDS:
+        state.player_state[f"{opp_key}_{card}_IN_HAND"] = 0
+    public_vps = state.player_state[f"{opp_key}_VICTORY_POINTS"]
+    if variant == 0:
+        state.player_state[f"{opp_key}_KNIGHT_IN_HAND"] = 2
+        state.player_state[f"{opp_key}_ACTUAL_VICTORY_POINTS"] = public_vps
+    else:
+        state.player_state[f"{opp_key}_VICTORY_POINT_IN_HAND"] = 2
+        state.player_state[f"{opp_key}_ACTUAL_VICTORY_POINTS"] = public_vps + 2
+
+    # 3. Reverse development deck order (unobservable to players).
+    if variant == 1:
+        state.development_listdeck = list(reversed(state.development_listdeck))
+
+
+def test_colonist_planner_registered_in_cli():
+    assert any(row.code == "P" for row in CLI_PLAYERS)
+    players = parse_cli_string("P:6:3,F")
+    assert isinstance(players[0], ColonistPlannerPlayer)
+    assert players[0].beam_width == 6
+    assert players[0].max_depth == 3
+
+
+def test_planner_never_calls_omniscient_execute_spectrum(monkeypatch):
+    def forbidden(*args, **kwargs):
+        raise AssertionError("ColonistPlannerPlayer must never call execute_spectrum")
+
+    monkeypatch.setattr(
+        "catanatron.players.tree_search_utils.execute_spectrum", forbidden
+    )
+    p0 = ColonistPlannerPlayer(Color.BLUE)
+    p1 = ValueFunctionPlayer(Color.RED)
+    game = create_colonist_1v1_game([p0, p1], seed=7)
+    for _ in range(120):
+        if game.winning_color() is not None:
+            break
+        game.play_tick()
+    assert p0.stats_summary()["choice_decisions"] > 0
+
+
+def test_leaf_and_decisions_invariant_to_opponent_hidden_state():
+    game, planner, _ = _advance_past_setup(seed=17)
+    # Advance until it is BLUE's post-roll PLAY_TURN.
+    while game.winning_color() is None:
+        if (
+            game.state.current_color() == Color.BLUE
+            and game.state.current_prompt == ActionPrompt.PLAY_TURN
+            and any(a.action_type == ActionType.END_TURN for a in game.playable_actions)
+        ):
+            break
+        game.play_tick()
+
+    # Give BLUE rich options: buy dev card, trade, play Knight, play Monopoly.
+    my_key = player_key(game.state, Color.BLUE)
+    for resource in RESOURCES:
+        game.state.player_state[f"{my_key}_{resource}_IN_HAND"] = 2
+    game.state.player_state[f"{my_key}_KNIGHT_IN_HAND"] = 1
+    game.state.player_state[f"{my_key}_MONOPOLY_IN_HAND"] = 1
+    game.state.player_state[f"{my_key}_KNIGHT_OWNED_AT_START"] = True
+    game.state.player_state[f"{my_key}_MONOPOLY_OWNED_AT_START"] = True
+    game.playable_actions = game.state.playable_actions = list(
+        __import__(
+            "catanatron.models.actions", fromlist=["generate_playable_actions"]
+        ).generate_playable_actions(game.state)
+    )
+
+    g0 = game.copy()
+    g1 = game.copy()
+    _scramble_hidden_opponent_state(g0, Color.RED, variant=0)
+    _scramble_hidden_opponent_state(g1, Color.RED, variant=1)
+
+    assert colonist_1v1_leaf_value(g0, Color.BLUE) == pytest.approx(
+        colonist_1v1_leaf_value(g1, Color.BLUE)
+    )
+    assert planner.decide(g0, list(g0.playable_actions)) == planner.decide(
+        g1, list(g1.playable_actions)
+    )
+
+    # Also verify MOVE_ROBBER invariance directly.
+    from catanatron.models.actions import robber_possibilities
+
+    g0.state.current_prompt = ActionPrompt.MOVE_ROBBER
+    g1.state.current_prompt = ActionPrompt.MOVE_ROBBER
+    rob0 = robber_possibilities(g0.state, Color.BLUE)
+    rob1 = robber_possibilities(g1.state, Color.BLUE)
+    assert planner.decide(g0, rob0) == planner.decide(g1, rob1)
+
+
+def test_leaf_respects_colonist_nine_card_discard_limit():
+    game, _, _ = _advance_past_setup(seed=23)
+    my_key = player_key(game.state, Color.BLUE)
+    for resource in RESOURCES:
+        game.state.player_state[f"{my_key}_{resource}_IN_HAND"] = 0
+
+    # 9 cards should incur ZERO discard penalty (only normal card value vs 8 cards).
+    game.state.player_state[f"{my_key}_WOOD_IN_HAND"] = 8
+    v8 = colonist_1v1_leaf_value(game, Color.BLUE, is_end_of_turn=True)
+    game.state.player_state[f"{my_key}_WOOD_IN_HAND"] = 9
+    v9 = colonist_1v1_leaf_value(game, Color.BLUE, is_end_of_turn=True)
+    game.state.player_state[f"{my_key}_WOOD_IN_HAND"] = 10
+    v10 = colonist_1v1_leaf_value(game, Color.BLUE, is_end_of_turn=True)
+
+    assert v9 >= v8
+    assert v10 < v9 - 3.0
+
+
+def test_beam_planner_finds_multi_step_trade_to_city_combo():
+    game, planner, _ = _advance_past_setup(seed=31)
+    while game.winning_color() is None:
+        if (
+            game.state.current_color() == Color.BLUE
+            and game.state.current_prompt == ActionPrompt.PLAY_TURN
+            and any(a.action_type == ActionType.END_TURN for a in game.playable_actions)
+        ):
+            break
+        game.play_tick()
+
+    # Give BLUE 8 WOOD + 1 WHEAT + 2 ORE (cannot build City directly, needs
+    # TWO 4:1 maritime trades: 4 WOOD->WHEAT and 4 WOOD->ORE, then BUILD_CITY!).
+    my_key = player_key(game.state, Color.BLUE)
+    for resource in RESOURCES:
+        game.state.player_state[f"{my_key}_{resource}_IN_HAND"] = 0
+    game.state.player_state[f"{my_key}_WOOD_IN_HAND"] = 8
+    game.state.player_state[f"{my_key}_WHEAT_IN_HAND"] = 1
+    game.state.player_state[f"{my_key}_ORE_IN_HAND"] = 2
+
+    from catanatron.models.actions import generate_playable_actions
+
+    actions = generate_playable_actions(game.state)
+    game.state.playable_actions = actions
+    game.playable_actions = actions
+
+    chosen = planner.decide(game, actions)
+    assert chosen.action_type == ActionType.MARITIME_TRADE
+    assert chosen.value[0] == "WOOD"
+    assert chosen.value[4] in ("WHEAT", "ORE")
+
+
+def test_planner_completes_full_colonist_1v1_game():
+    p0 = ColonistPlannerPlayer(Color.BLUE)
+    p1 = ValueFunctionPlayer(Color.RED)
+    game = create_colonist_1v1_game([p0, p1], seed=99)
+    winner = game.play()
+    assert winner in (Color.BLUE, Color.RED)
+    summary = p0.stats_summary()
+    assert summary["decisions"] > 0
+    assert summary["opening_minimax_decisions"] == 2
+    assert summary["latency_p95_ms"] is not None
+
+
+def test_public_card_counter_is_exact_before_discards_and_ignores_discard_identity():
+    from catanatron.players.public_belief import estimate_opponent_hand_belief
+    from catanatron.state_functions import get_player_freqdeck
+
+    p0 = ColonistPlannerPlayer(Color.BLUE)
+    p1 = ValueFunctionPlayer(Color.RED)
+    game = create_colonist_1v1_game([p0, p1], seed=123)
+
+    checked_exact = 0
+    for _ in range(180):
+        if game.winning_color() is not None:
+            break
+        game.play_tick()
+        if game.state.is_initial_build_phase:
+            continue
+        belief = estimate_opponent_hand_belief(game, Color.BLUE)
+        opp_hand = dict(zip(RESOURCES, get_player_freqdeck(game.state, Color.RED)))
+        assert sum(belief.expected.values()) == pytest.approx(sum(opp_hand.values()))
+        # Before any opponent 7-discard (and without rare bank depletion), exact match!
+        opp_discards = sum(
+            1
+            for rec in game.state.action_records
+            if rec.action.action_type == ActionType.DISCARD_RESOURCE
+            and rec.action.color == Color.RED
+        )
+        if opp_discards == 0 and belief.total_cards > 0:
+            assert belief.is_exact
+            for res in RESOURCES:
+                assert belief.expected[res] == pytest.approx(opp_hand[res])
+            checked_exact += 1
+    assert checked_exact >= 5
+
+    # Verify opponent discard card identity is deliberately ignored (Colonist.io rule).
+    g_a = game.copy()
+    g_b = game.copy()
+    from catanatron.models.enums import ActionRecord
+
+    g_a.state.action_records.append(
+        ActionRecord(Action(Color.RED, ActionType.DISCARD_RESOURCE, "WOOD"), "WOOD")
+    )
+    g_b.state.action_records.append(
+        ActionRecord(Action(Color.RED, ActionType.DISCARD_RESOURCE, "ORE"), "ORE")
+    )
+    b_a = estimate_opponent_hand_belief(g_a, Color.BLUE)
+    b_b = estimate_opponent_hand_belief(g_b, Color.BLUE)
+    assert b_a.expected == b_b.expected
+    assert not b_a.is_exact
+
+
+def test_cli_flags_allow_toggling_opening_search_and_card_counter():
+    players = parse_cli_string("P:8:3:0:0:0,P:10:4:1:1:1")
+    v1, v3 = players
+    assert isinstance(v1, ColonistPlannerPlayer)
+    assert isinstance(v3, ColonistPlannerPlayer)
+    assert (v1.opening_search, v1.use_card_counter, v1.opponent_lookahead) == (
+        False,
+        False,
+        False,
+    )
+    assert (v3.opening_search, v3.use_card_counter, v3.opponent_lookahead) == (
+        True,
+        True,
+        True,
+    )
+
+
+def test_opponent_turn_expectimax_is_strictly_hidden_info_invariant():
+    from catanatron.players.colonist_planner import (
+        _evaluate_opponent_turn_expectimax,
+        _public_roll_probabilities,
+    )
+    from catanatron.players.public_belief import estimate_opponent_hand_belief
+
+    game, _, _ = _advance_past_setup(seed=77)
+    for _ in range(40):
+        if game.winning_color() is not None:
+            break
+        game.play_tick()
+        if (
+            game.state.current_color() == Color.BLUE
+            and game.state.current_prompt == ActionPrompt.PLAY_TURN
+            and any(a.action_type == ActionType.END_TURN for a in game.playable_actions)
+        ):
+            break
+
+    g0 = game.copy()
+    g1 = game.copy()
+    _scramble_hidden_opponent_state(g0, Color.RED, variant=0)
+    _scramble_hidden_opponent_state(g1, Color.RED, variant=1)
+
+    b0 = estimate_opponent_hand_belief(g0, Color.BLUE)
+    b1 = estimate_opponent_hand_belief(g1, Color.BLUE)
+    assert b0.expected == b1.expected
+
+    r0 = _public_roll_probabilities(g0, Color.RED)
+    r1 = _public_roll_probabilities(g1, Color.RED)
+    ev0 = _evaluate_opponent_turn_expectimax(g0, Color.BLUE, b0, r0)
+    ev1 = _evaluate_opponent_turn_expectimax(g1, Color.BLUE, b1, r1)
+    assert ev0 == pytest.approx(ev1)

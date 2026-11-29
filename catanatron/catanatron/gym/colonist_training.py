@@ -449,20 +449,24 @@ def warmstart_bc_into_maskable_ppo(
     *,
     checkpoint_schema: Optional[dict[str, Any]] = None,
     expected_schema: Optional[dict[str, Any]] = None,
+    expected_activation: Optional[type] = None,
 ) -> int:
     """
     Copy BC ``Sequential`` weights into SB3 ``MaskableActorCriticPolicy``.
 
-    Every actor layer and tensor must be present with an identical shape.  The
-    old best-effort behavior could silently load only the first layer and still
-    report success, producing a policy that was mostly random. Validation is
-    completed before the first tensor is mutated, so failure is atomic.
+    Every actor layer, activation, and tensor must match the BC MLP layout.
+    The old best-effort behavior could silently load only the first layer or
+    copy ReLU BC weights into SB3's default Tanh actor, producing corrupted
+    logits at step 0. Validation is completed before the first tensor is
+    mutated, so failure is atomic, followed by a deterministic logit-equivalence
+    self-check.
 
     When schemas are supplied they are checked before shape validation. Both
     must be supplied together; callers must never imply semantic compatibility
     from tensor shape alone. Returns the number of copied parameter tensors.
     """
     import torch
+    from torch.nn import functional as F
 
     if (checkpoint_schema is None) != (expected_schema is None):
         raise ValueError(
@@ -475,9 +479,27 @@ def warmstart_bc_into_maskable_ppo(
             expected_schema, checkpoint_schema, context="BC warm-start"
         )
 
-    pi_linears = [
-        m for m in policy.mlp_extractor.policy_net if isinstance(m, torch.nn.Linear)
+    required_activation = (
+        torch.nn.ReLU if expected_activation is None else expected_activation
+    )
+    policy_modules = list(policy.mlp_extractor.policy_net)
+    pi_linears = [m for m in policy_modules if isinstance(m, torch.nn.Linear)]
+    non_linear_modules = [
+        m for m in policy_modules if not isinstance(m, torch.nn.Linear)
     ]
+    bad_activations = [
+        type(m).__name__
+        for m in non_linear_modules
+        if not isinstance(m, required_activation)
+    ]
+    if bad_activations or len(non_linear_modules) != len(pi_linears):
+        found = [type(m).__name__ for m in non_linear_modules]
+        raise ValueError(
+            "BC/PPO actor activation mismatch: "
+            f"expected {len(pi_linears)} {required_activation.__name__} layer(s), "
+            f"found {found}. Pass activation_fn=torch.nn.{required_activation.__name__} "
+            "in policy_kwargs when constructing MaskablePPO."
+        )
     action_net = getattr(policy, "action_net", None)
     if not isinstance(action_net, torch.nn.Linear):
         raise ValueError("PPO policy has no linear action_net to warm-start")
@@ -520,6 +542,30 @@ def warmstart_bc_into_maskable_ppo(
     with torch.no_grad():
         for destination_tensor, source_tensor in copy_plan:
             destination_tensor.copy_(source_tensor)
+
+        if required_activation is torch.nn.ReLU and pi_linears:
+            device = pi_linears[0].weight.device
+            dtype = pi_linears[0].weight.dtype
+            generator = torch.Generator(device="cpu").manual_seed(0)
+            probe = torch.randn(
+                (2, pi_linears[0].in_features),
+                generator=generator,
+                dtype=dtype,
+            ).to(device)
+            expected = probe
+            for layer_index, prefix in enumerate(source_prefixes):
+                weight = bc_state[f"{prefix}.weight"].to(device=device, dtype=dtype)
+                bias = bc_state[f"{prefix}.bias"].to(device=device, dtype=dtype)
+                expected = F.linear(expected, weight, bias)
+                if layer_index < len(source_prefixes) - 1:
+                    expected = F.relu(expected)
+            actual = policy.action_net(policy.mlp_extractor.policy_net(probe))
+            max_diff = float((actual - expected).abs().max().item())
+            if not torch.allclose(actual, expected, atol=1e-5, rtol=1e-5):
+                raise RuntimeError(
+                    "BC/PPO warm-start logit verification failed: "
+                    f"max_abs_diff={max_diff:.6g}"
+                )
     return len(copy_plan)
 
 
@@ -769,6 +815,26 @@ CURRICULUM_PRESETS: dict[str, CurriculumSchedule] = {
             ),
             CurriculumStage(
                 250_000, league_weight=0.70, teacher_weight=0.30, baseline_weight=0.0
+            ),
+        )
+    ),
+    "f_heavy": CurriculumSchedule(
+        stages=(
+            CurriculumStage(
+                0,
+                league_weight=0.15,
+                teacher_weight=0.80,
+                baseline_weight=0.05,
+                teacher_codes=("F",),
+                baseline_code="VP",
+            ),
+            CurriculumStage(
+                100_000,
+                league_weight=0.35,
+                teacher_weight=0.60,
+                baseline_weight=0.05,
+                teacher_codes=("F",),
+                baseline_code="VP",
             ),
         )
     ),

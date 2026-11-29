@@ -303,6 +303,9 @@ def test_curriculum_schedule_changes_weights():
     late = schedule.stage_for(1_000_000)
     assert early.teacher_weight > early.league_weight
     assert late.league_weight > early.league_weight
+    f_heavy = curriculum_from_name("f_heavy")
+    assert f_heavy.stage_for(0).teacher_codes == ("F",)
+    assert f_heavy.stage_for(0).teacher_weight >= 0.75
 
 
 def test_mixed_opponent_factory_uses_live_league_fallback():

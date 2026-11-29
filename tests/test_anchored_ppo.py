@@ -80,3 +80,57 @@ def test_anchor_trains_and_saves_an_ordinary_inference_checkpoint(tmp_path):
 def test_anchor_coefficient_must_be_non_negative():
     with pytest.raises(ValueError, match="non-negative"):
         AnchoredMaskablePPO("MlpPolicy", gym.make("CartPole-v1"), bc_anchor_coef=-0.1)
+
+
+def test_critic_warmup_steps_must_be_non_negative():
+    with pytest.raises(ValueError, match="non-negative"):
+        AnchoredMaskablePPO(
+            "MlpPolicy", gym.make("CartPole-v1"), critic_warmup_steps=-1
+        )
+
+
+def test_critic_warmup_freezes_actor_then_unfreezes_after_threshold():
+    env = ActionMasker(
+        gym.make("CartPole-v1"),
+        lambda wrapped: np.ones(wrapped.action_space.n, dtype=bool),
+    )
+    model = AnchoredMaskablePPO(
+        "MlpPolicy",
+        env,
+        n_steps=4,
+        batch_size=4,
+        n_epochs=2,
+        learning_rate=1e-2,
+        policy_kwargs={"net_arch": {"pi": [8], "vf": [8]}, "activation_fn": torch.nn.ReLU},
+        critic_warmup_steps=4,
+        seed=0,
+    )
+    actor_params = [
+        *model.policy.mlp_extractor.policy_net.parameters(),
+        *model.policy.action_net.parameters(),
+    ]
+    critic_params = [
+        *model.policy.mlp_extractor.value_net.parameters(),
+        *model.policy.value_net.parameters(),
+    ]
+    actor_before = [p.detach().clone() for p in actor_params]
+    critic_before = [p.detach().clone() for p in critic_params]
+
+    # First 4 steps are within critic_warmup_steps: only critic should move.
+    model.learn(total_timesteps=4, reset_num_timesteps=True)
+    assert all(
+        torch.equal(before, current)
+        for before, current in zip(actor_before, actor_params)
+    )
+    assert all(p not in model.policy.optimizer.state for p in actor_params)
+    assert any(
+        not torch.equal(before, current)
+        for before, current in zip(critic_before, critic_params)
+    )
+
+    # Next 4 steps exceed critic_warmup_steps: actor should now update.
+    model.learn(total_timesteps=4, reset_num_timesteps=False)
+    assert any(
+        not torch.equal(before, current)
+        for before, current in zip(actor_before, actor_params)
+    )

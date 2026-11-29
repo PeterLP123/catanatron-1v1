@@ -116,6 +116,12 @@ CLI_PLAYERS = [
         "Visible same-turn PUCT with public dice and development-card chance nodes.",
         "catanatron.players.visible_chance_puct.VisibleChancePuctPlayer",
     ),
+    CliPlayer(
+        "P",
+        "ColonistPlannerPlayer",
+        "Hidden-info-safe Colonist 1v1 deterministic same-turn beam planner. Params: BEAM_WIDTH, MAX_DEPTH",
+        "catanatron.players.colonist_planner.ColonistPlannerPlayer",
+    ),
 ]
 
 
