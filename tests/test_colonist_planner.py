@@ -295,3 +295,132 @@ def test_opponent_turn_expectimax_is_strictly_hidden_info_invariant():
     ev0 = _evaluate_opponent_turn_expectimax(g0, Color.BLUE, b0, r0)
     ev1 = _evaluate_opponent_turn_expectimax(g1, Color.BLUE, b1, r1)
     assert ev0 == pytest.approx(ev1)
+
+
+def test_planner_features_and_learned_leaf_are_hidden_info_invariant(tmp_path):
+    import json
+    import numpy as np
+    from catanatron.players.planner_value import (
+        NUM_PLANNER_FEATURES,
+        PLANNER_FEATURE_NAMES,
+        LearnedPlannerValueModel,
+        extract_colonist_1v1_features,
+    )
+
+    game, _, _ = _advance_past_setup(seed=88)
+    g0 = game.copy()
+    g1 = game.copy()
+    _scramble_hidden_opponent_state(g0, Color.RED, variant=0)
+    _scramble_hidden_opponent_state(g1, Color.RED, variant=1)
+
+    f0 = extract_colonist_1v1_features(g0, Color.BLUE)
+    f1 = extract_colonist_1v1_features(g1, Color.BLUE)
+    assert f0.shape == (NUM_PLANNER_FEATURES,)
+    assert np.allclose(f0, f1)
+
+    model_path = tmp_path / "value_linear.json"
+    model_path.write_text(
+        json.dumps(
+            {
+                "kind": "linear",
+                "feature_names": list(PLANNER_FEATURE_NAMES),
+                "mean": [0.0] * NUM_PLANNER_FEATURES,
+                "std": [1.0] * NUM_PLANNER_FEATURES,
+                "weights": [0.1] * NUM_PLANNER_FEATURES,
+                "bias": 0.0,
+                "output_scale": 25.0,
+            }
+        ),
+        encoding="utf-8",
+    )
+    leaf = LearnedPlannerValueModel.load(model_path).make_leaf_fn()
+    assert leaf(g0, Color.BLUE) == pytest.approx(leaf(g1, Color.BLUE))
+
+    p = ColonistPlannerPlayer(Color.BLUE, leaf_model_path=str(model_path))
+    assert p.decide(g0, list(g0.playable_actions)) == p.decide(
+        g1, list(g1.playable_actions)
+    )
+
+
+def test_optimal_multi_card_discard_preserves_city_combo():
+    from catanatron.models.actions import discard_possibilities
+
+    game, planner, _ = _advance_past_setup(seed=44)
+    my_key = player_key(game.state, Color.BLUE)
+    for r in RESOURCES:
+        game.state.player_state[f"{my_key}_{r}_IN_HAND"] = 0
+    # 10 cards: exact City (2 WHEAT + 3 ORE) + 5 SHEEP -> must discard 5.
+    # Optimal multi-card discard drops all 5 SHEEP to keep the full City!
+    game.state.player_state[f"{my_key}_WHEAT_IN_HAND"] = 2
+    game.state.player_state[f"{my_key}_ORE_IN_HAND"] = 3
+    game.state.player_state[f"{my_key}_SHEEP_IN_HAND"] = 5
+    game.state.current_prompt = ActionPrompt.DISCARD
+    game.state.current_player_index = game.state.color_to_index[Color.BLUE]
+    game.state.discard_counts[game.state.current_player_index] = 5
+
+    actions = discard_possibilities(game.state, Color.BLUE)
+    chosen = planner.decide(game, actions)
+    assert chosen.action_type == ActionType.DISCARD_RESOURCE
+    assert chosen.value == "SHEEP"
+
+
+def test_port_aware_opening_candidates_preserve_top_ports():
+    from catanatron.players.colonist_planner import (
+        _node_to_port_resource,
+        _select_opening_candidates,
+    )
+
+    p0 = ColonistPlannerPlayer(Color.BLUE, port_aware_opening=True)
+    p1 = ValueFunctionPlayer(Color.RED)
+    game = create_colonist_1v1_game([p0, p1], seed=17)
+    actions = list(game.playable_actions)
+    port_lookup = _node_to_port_resource(game.state.board.map)
+
+    base = _select_opening_candidates(game, Color.BLUE, actions, k_limit=6, port_slots=0)
+    with_ports = _select_opening_candidates(
+        game, Color.BLUE, actions, k_limit=6, port_slots=3
+    )
+    assert len(base) == 6
+    assert len(with_ports) == 9
+    assert any(a.value in port_lookup for a in with_ports)
+    # Must include at least 3 distinct port nodes (either in top-6 or added slots).
+    assert sum(1 for a in with_ports if a.value in port_lookup) >= 3
+
+
+def test_causal_weights_json_loads_and_is_hidden_info_invariant(tmp_path):
+    import json
+
+    weights_path = tmp_path / "causal_weights.json"
+    weights_path.write_text(
+        json.dumps(
+            {
+                "kind": "causal_weights",
+                "weights": {
+                    "resource_weights": {
+                        "WOOD": 0.95,
+                        "BRICK": 1.00,
+                        "SHEEP": 0.90,
+                        "WHEAT": 1.18,
+                        "ORE": 1.14,
+                    },
+                    "prod_weight": 34.0,
+                    "port_mult": 1.2,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    game, _, _ = _advance_past_setup(seed=52)
+    g0 = game.copy()
+    g1 = game.copy()
+    _scramble_hidden_opponent_state(g0, Color.RED, variant=0)
+    _scramble_hidden_opponent_state(g1, Color.RED, variant=1)
+
+    p = ColonistPlannerPlayer(
+        Color.BLUE, leaf_model_path=str(weights_path), port_aware_opening=True
+    )
+    assert p._leaf_weights["prod_weight"] == pytest.approx(34.0)
+    assert p._leaf_weights["port_mult"] == pytest.approx(1.2)
+    assert p.decide(g0, list(g0.playable_actions)) == p.decide(
+        g1, list(g1.playable_actions)
+    )

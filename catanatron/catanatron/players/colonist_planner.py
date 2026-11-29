@@ -15,7 +15,9 @@ hidden VP cards, and development-deck ordering are never read or exposed.
 from __future__ import annotations
 
 import functools
+import json
 import time
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -78,6 +80,39 @@ RESOURCE_PRODUCTION_WEIGHTS = {
     "SHEEP": 0.90,
     "WHEAT": 1.15,
     "ORE": 1.12,
+}
+
+# Causal self-play-informed presets (all monotonic signs preserved to avoid
+# offline confounding while reflecting true 15-VP OWS / Army / endgame dynamics).
+LEAF_WEIGHT_PRESETS: dict[str, dict[str, object]] = {
+    "default": {
+        "resource_weights": RESOURCE_PRODUCTION_WEIGHTS,
+        "prod_weight": 32.0,
+        "prod_decay_start": 8,
+        "prod_decay_slope": 0.08,
+        "prod_decay_floor": 0.35,
+        "vp_endgame_slope": 1.5,
+        "army_mult": 1.0,
+        "knight_in_hand": 1.9,
+        "port_mult": 1.0,
+    },
+    "ows": {
+        "resource_weights": {
+            "WOOD": 0.75,
+            "BRICK": 0.95,
+            "SHEEP": 0.92,
+            "WHEAT": 1.25,
+            "ORE": 1.48,
+        },
+        "prod_weight": 44.0,
+        "prod_decay_start": 6,
+        "prod_decay_slope": 0.095,
+        "prod_decay_floor": 0.22,
+        "vp_endgame_slope": 2.2,
+        "army_mult": 1.45,
+        "knight_in_hand": 2.6,
+        "port_mult": 1.15,
+    },
 }
 
 # Precomputed static graph adjacency to avoid NetworkX overhead in hot loops.
@@ -465,6 +500,7 @@ def colonist_1v1_leaf_value(
     *,
     is_end_of_turn: bool = True,
     cached_p7: float | None = None,
+    weights: dict[str, object] | None = None,
 ) -> float:
     """Calibrated Colonist 1v1 position value (~10 points = 1 VP).
 
@@ -480,37 +516,44 @@ def colonist_1v1_leaf_value(
     if my_vps >= game.vps_to_win:
         return TERMINAL_WIN_SCORE
 
+    w = weights or LEAF_WEIGHT_PRESETS["default"]
+    res_weights: dict[str, float] = w["resource_weights"]  # type: ignore[assignment]
+    prod_weight = float(w["prod_weight"])  # type: ignore[arg-type]
+    decay_start = int(w["prod_decay_start"])  # type: ignore[arg-type]
+    decay_slope = float(w["prod_decay_slope"])  # type: ignore[arg-type]
+    decay_floor = float(w["prod_decay_floor"])  # type: ignore[arg-type]
+    vp_slope = float(w["vp_endgame_slope"])  # type: ignore[arg-type]
+    army_mult = float(w["army_mult"])  # type: ignore[arg-type]
+    knight_val = float(w["knight_in_hand"])  # type: ignore[arg-type]
+    port_mult = float(w["port_mult"])  # type: ignore[arg-type]
+
     enemies = list(get_enemy_colors(state.colors, color))
     opp_color = enemies[0] if enemies else None
     opp_vps = get_visible_victory_points(state, opp_color) if opp_color else 0
 
     max_vps = max(my_vps, opp_vps)
-    vp_weight = 10.0 + 1.5 * max(0, max_vps - 10)
-    prod_scale = max(0.35, 1.0 - max(0, max_vps - 8) * 0.08)
+    vp_weight = 10.0 + vp_slope * max(0, max_vps - 10)
+    prod_scale = max(decay_floor, 1.0 - max(0, max_vps - decay_start) * decay_slope)
 
     score = vp_weight * (my_vps - opp_vps)
 
     # 1. Effective resource production & variety (public board + robber).
     my_prod = _effective_production_by_resource(game, color, consider_robber=True)
-    my_weighted_prod = sum(
-        my_prod[r] * RESOURCE_PRODUCTION_WEIGHTS[r] for r in RESOURCES
-    )
+    my_weighted_prod = sum(my_prod[r] * res_weights[r] for r in RESOURCES)
     my_variety = sum(1 for r in RESOURCES if my_prod[r] > 0)
 
     if opp_color is not None:
         opp_prod = _effective_production_by_resource(
             game, opp_color, consider_robber=True
         )
-        opp_weighted_prod = sum(
-            opp_prod[r] * RESOURCE_PRODUCTION_WEIGHTS[r] for r in RESOURCES
-        )
+        opp_weighted_prod = sum(opp_prod[r] * res_weights[r] for r in RESOURCES)
         opp_variety = sum(1 for r in RESOURCES if opp_prod[r] > 0)
     else:
         opp_prod = {r: 0.0 for r in RESOURCES}
         opp_weighted_prod = 0.0
         opp_variety = 0
 
-    score += 32.0 * prod_scale * (my_weighted_prod - opp_weighted_prod)
+    score += prod_weight * prod_scale * (my_weighted_prod - opp_weighted_prod)
     score += 2.2 * prod_scale * (my_variety - opp_variety)
 
     my_buildings = state.buildings_by_color[color]
@@ -527,7 +570,7 @@ def colonist_1v1_leaf_value(
         state.board.get_player_port_resources(opp_color) if opp_color else set()
     )
     opp_port_val = _port_synergy_value(opp_ports, opp_prod) if opp_color else 0.0
-    score += prod_scale * (my_port_val - opp_port_val)
+    score += port_mult * prod_scale * (my_port_val - opp_port_val)
 
     # 3. Expansion & reachability (only valued while settlements remain).
     my_key = player_key(state, color)
@@ -588,20 +631,20 @@ def colonist_1v1_leaf_value(
         knights_needed = army_target - my_played_knights
         swing_mult = 1.6 if opp_has_army else 1.0
         if knights_needed == 1:
-            score += 3.0 * swing_mult
+            score += 3.0 * army_mult * swing_mult
         elif knights_needed == 2:
-            score += 1.2 * swing_mult
+            score += 1.2 * army_mult * swing_mult
         else:
-            score += 0.35 * my_played_knights
+            score += 0.35 * army_mult * my_played_knights
     else:
-        score += 0.55 * min(max(my_played_knights - opp_played_knights, 0), 3)
+        score += 0.55 * army_mult * min(max(my_played_knights - opp_played_knights, 0), 3)
 
     # 5. Own private dev cards (VP cards already counted in my_vps) & opponent public dev count.
     my_knights_in_hand = get_dev_cards_in_hand(state, color, "KNIGHT")
     my_yop_in_hand = get_dev_cards_in_hand(state, color, "YEAR_OF_PLENTY")
     my_mono_in_hand = get_dev_cards_in_hand(state, color, "MONOPOLY")
     my_rb_in_hand = get_dev_cards_in_hand(state, color, "ROAD_BUILDING")
-    score += 1.9 * my_knights_in_hand
+    score += knight_val * my_knights_in_hand
     score += 2.9 * my_yop_in_hand
     score += 2.8 * my_mono_in_hand
     if my_roads_left >= 2:
@@ -645,9 +688,13 @@ def colonist_1v1_leaf_value(
     return float(score)
 
 
-def _opening_completion_value(game: "Game", color: Color) -> float:
+def _opening_completion_value(
+    game: "Game", color: Color, *, weights: dict[str, object] | None = None
+) -> float:
     """Evaluate a completed 1v1 initial setup (4 settlements + 4 roads)."""
-    score = colonist_1v1_leaf_value(game, color, is_end_of_turn=False)
+    score = colonist_1v1_leaf_value(
+        game, color, is_end_of_turn=False, weights=weights
+    )
     state = game.state
     enemies = list(get_enemy_colors(state.colors, color))
     opp_color = enemies[0] if enemies else None
@@ -680,22 +727,39 @@ def _opening_completion_value(game: "Game", color: Color) -> float:
 
 
 def _static_setup_candidate_score(
-    game: "Game", acting_color: Color, node_id: int
+    game: "Game",
+    acting_color: Color,
+    node_id: int,
+    *,
+    existing_prod: dict[str, float] | None = None,
+    existing_ports: set | None = None,
+    is_second_house: bool | None = None,
+    weights: dict[str, object] | None = None,
 ) -> float:
     """Fast heuristic ordering for initial settlement candidates in minimax."""
-    existing_prod = _effective_production_by_resource(
-        game, acting_color, consider_robber=True
+    if existing_prod is None:
+        existing_prod = _effective_production_by_resource(
+            game, acting_color, consider_robber=True
+        )
+    if existing_ports is None:
+        existing_ports = game.state.board.get_player_port_resources(acting_color)
+    if is_second_house is None:
+        is_second_house = (
+            len(get_player_buildings(game.state, acting_color, SETTLEMENT)) == 1
+        )
+    res_weights: dict[str, float] = (
+        weights["resource_weights"]  # type: ignore[index]
+        if weights is not None and "resource_weights" in weights
+        else RESOURCE_PRODUCTION_WEIGHTS
     )
-    existing_ports = game.state.board.get_player_port_resources(acting_color)
     catan_map = game.state.board.map
     node_prod = catan_map.node_production[node_id]
 
     score = 0.0
-    is_second_house = len(get_player_buildings(game.state, acting_color, SETTLEMENT)) == 1
     for resource, prob in node_prod.items():
         if prob <= 0:
             continue
-        weight = RESOURCE_PRODUCTION_WEIGHTS[resource]
+        weight = res_weights[resource]
         scarcity = 1.45 if existing_prod[resource] == 0.0 else 1.0
         score += prob * weight * scarcity
         if is_second_house:
@@ -712,6 +776,80 @@ def _static_setup_candidate_score(
                 combined_res_prod = existing_prod[port_res] + node_prod.get(port_res, 0.0)
                 score += 0.04 + 0.55 * combined_res_prod
     return score
+
+
+def _select_opening_candidates(
+    game: "Game",
+    acting_color: Color,
+    actions: list["Action"],
+    k_limit: int,
+    *,
+    port_slots: int = 0,
+    weights: dict[str, object] | None = None,
+) -> list["Action"]:
+    """Rank initial settlement actions and optionally preserve top port combos."""
+    existing_prod = _effective_production_by_resource(
+        game, acting_color, consider_robber=True
+    )
+    existing_ports = game.state.board.get_player_port_resources(acting_color)
+    is_second_house = (
+        len(get_player_buildings(game.state, acting_color, SETTLEMENT)) == 1
+    )
+    scored = [
+        (
+            _static_setup_candidate_score(
+                game,
+                acting_color,
+                a.value,
+                existing_prod=existing_prod,
+                existing_ports=existing_ports,
+                is_second_house=is_second_house,
+                weights=weights,
+            ),
+            a,
+        )
+        for a in actions
+    ]
+    scored.sort(key=lambda item: item[0], reverse=True)
+    selected = [a for _, a in scored[:k_limit]]
+    if port_slots <= 0 or len(selected) >= len(actions):
+        return selected
+
+    catan_map = game.state.board.map
+    port_lookup = _node_to_port_resource(catan_map)
+    selected_nodes = {a.value for a in selected}
+
+    # On pick 1 (or Seat 1's first pick), estimate best still-available tile for each
+    # resource so 2:1 port combos aren't pruned before minimax can pair them.
+    best_avail_res: dict[str, float] = {r: 0.0 for r in RESOURCES}
+    if not is_second_house:
+        for a in actions:
+            np_map = catan_map.node_production[a.value]
+            for r, prob in np_map.items():
+                if prob > best_avail_res[r]:
+                    best_avail_res[r] = prob
+
+    port_extras: list[tuple[float, "Action"]] = []
+    for base_score, a in scored[k_limit:]:
+        node_id = a.value
+        if node_id in selected_nodes or node_id not in port_lookup:
+            continue
+        port_res = port_lookup[node_id]
+        if port_res in existing_ports:
+            continue
+        if port_res is None:
+            combo_score = base_score + 0.14
+        else:
+            node_p = catan_map.node_production[node_id].get(port_res, 0.0)
+            future_p = 0.55 * best_avail_res[port_res] if not is_second_house else 0.0
+            combo_score = base_score + 0.05 + 0.65 * (
+                existing_prod[port_res] + node_p + future_p
+            )
+        port_extras.append((combo_score, a))
+
+    port_extras.sort(key=lambda item: item[0], reverse=True)
+    selected.extend(a for _, a in port_extras[:port_slots])
+    return selected
 
 
 def _prune_redundant_deterministic_actions(
@@ -768,12 +906,15 @@ def _score_public_robber_move(
     *,
     opp_belief: OpponentHandBelief | None = None,
     opp_roll_probs: dict[int, float] | None = None,
+    weights: dict[str, object] | None = None,
 ) -> float:
     """Score MOVE_ROBBER without peeking at opponent's hidden resource mix."""
     coordinate, robbed_color = action.value
     game_copy = game.copy()
     game_copy.state.board.robber_coordinate = coordinate
-    score = colonist_1v1_leaf_value(game_copy, color, is_end_of_turn=False)
+    score = colonist_1v1_leaf_value(
+        game_copy, color, is_end_of_turn=False, weights=weights
+    )
 
     # Conditional balanced-dice blocking bonus: prefer blocking tiles whose numbers
     # have higher *current* conditional probability in DiceControllerBalanced.
@@ -835,30 +976,38 @@ def _score_public_buy_dev_card(
     action: "Action",
     *,
     cached_p7: float | None = None,
+    leaf_fn=None,
 ) -> float:
     """Public-belief expected end-of-turn value of BUY_DEVELOPMENT_CARD."""
     distribution = public_unseen_development_distribution(game, color)
     if not distribution:
         return -TERMINAL_WIN_SCORE
 
+    eval_leaf = leaf_fn or colonist_1v1_leaf_value
     base_copy = game.copy()
+    ps = base_copy.state.player_state
     my_key = player_key(base_copy.state, color)
-    base_copy.state.player_state[f"{my_key}_WHEAT_IN_HAND"] -= 1
-    base_copy.state.player_state[f"{my_key}_SHEEP_IN_HAND"] -= 1
-    base_copy.state.player_state[f"{my_key}_ORE_IN_HAND"] -= 1
+    ps[f"{my_key}_WHEAT_IN_HAND"] -= 1
+    ps[f"{my_key}_SHEEP_IN_HAND"] -= 1
+    ps[f"{my_key}_ORE_IN_HAND"] -= 1
 
     expected = 0.0
+    vps_to_win = base_copy.vps_to_win
+    vp_key = f"{my_key}_ACTUAL_VICTORY_POINTS"
     for card, probability in distribution:
-        option = base_copy.copy()
-        option.state.player_state[f"{my_key}_{card}_IN_HAND"] += 1
+        card_key = f"{my_key}_{card}_IN_HAND"
+        ps[card_key] += 1
         if card == VICTORY_POINT:
-            option.state.player_state[f"{my_key}_ACTUAL_VICTORY_POINTS"] += 1
-        if get_actual_victory_points(option.state, color) >= option.vps_to_win:
+            ps[vp_key] += 1
+        if ps[vp_key] >= vps_to_win:
             val = CHANCE_WIN_UTILITY
         else:
-            val = colonist_1v1_leaf_value(
-                option, color, is_end_of_turn=True, cached_p7=cached_p7
+            val = eval_leaf(
+                base_copy, color, is_end_of_turn=True, cached_p7=cached_p7
             )
+        ps[card_key] -= 1
+        if card == VICTORY_POINT:
+            ps[vp_key] -= 1
         expected += float(probability) * val
     return expected
 
@@ -871,6 +1020,7 @@ def _score_public_monopoly(
     *,
     opp_belief: OpponentHandBelief | None = None,
     cached_p7: float | None = None,
+    weights: dict[str, object] | None = None,
 ) -> float:
     """Public-only expected value of PLAY_MONOPOLY(resource).
 
@@ -923,7 +1073,7 @@ def _score_public_monopoly(
 
     # Evaluate stopping immediately vs taking up to 2 follow-up deterministic actions.
     best_sim_val = colonist_1v1_leaf_value(
-        sim, color, is_end_of_turn=True, cached_p7=cached_p7
+        sim, color, is_end_of_turn=True, cached_p7=cached_p7, weights=weights
     )
     for follow in _prune_redundant_deterministic_actions(
         sim, color, list(sim.playable_actions), frozenset()
@@ -939,7 +1089,7 @@ def _score_public_monopoly(
             best_sim_val = max(best_sim_val, CHANCE_WIN_UTILITY)
             continue
         v1 = colonist_1v1_leaf_value(
-            after1, color, is_end_of_turn=True, cached_p7=cached_p7
+            after1, color, is_end_of_turn=True, cached_p7=cached_p7, weights=weights
         )
         if v1 > best_sim_val:
             best_sim_val = v1
@@ -957,7 +1107,7 @@ def _score_public_monopoly(
                 best_sim_val = max(best_sim_val, CHANCE_WIN_UTILITY)
                 continue
             v2 = colonist_1v1_leaf_value(
-                after2, color, is_end_of_turn=True, cached_p7=cached_p7
+                after2, color, is_end_of_turn=True, cached_p7=cached_p7, weights=weights
             )
             if v2 > best_sim_val:
                 best_sim_val = v2
@@ -974,6 +1124,7 @@ def _score_public_knight_before_or_during_turn(
     *,
     is_pre_roll: bool,
     opp_belief: OpponentHandBelief | None = None,
+    weights: dict[str, object] | None = None,
 ) -> float:
     """Public-only value of playing a Knight now (best public robber tile + Army)."""
     from catanatron.models.actions import robber_possibilities
@@ -992,12 +1143,12 @@ def _score_public_knight_before_or_during_turn(
     robber_actions = robber_possibilities(knight_game.state, color)
     if not robber_actions:
         return colonist_1v1_leaf_value(
-            knight_game, color, is_end_of_turn=not is_pre_roll
+            knight_game, color, is_end_of_turn=not is_pre_roll, weights=weights
         )
 
     best_score = max(
         _score_public_robber_move(
-            knight_game, color, robber_action, opp_belief=opp_belief
+            knight_game, color, robber_action, opp_belief=opp_belief, weights=weights
         )
         for robber_action in robber_actions
     )
@@ -1037,6 +1188,9 @@ class ColonistPlannerPlayer(Player):
         opening_search: bool = True,
         use_card_counter: bool = True,
         opponent_lookahead: bool = False,
+        leaf_model_path: str | None = None,
+        leaf_blend: float = 1.0,
+        port_aware_opening: bool = False,
     ) -> None:
         super().__init__(color)
         self.beam_width = max(1, int(beam_width))
@@ -1044,6 +1198,29 @@ class ColonistPlannerPlayer(Player):
         self.opening_search = _as_bool(opening_search)
         self.use_card_counter = _as_bool(use_card_counter)
         self.opponent_lookahead = _as_bool(opponent_lookahead)
+        self.port_aware_opening = _as_bool(port_aware_opening)
+        self.leaf_model_path = (
+            str(leaf_model_path)
+            if leaf_model_path not in (None, "", "None", "none")
+            else None
+        )
+        self.leaf_blend = float(leaf_blend)
+        self._leaf_weights = LEAF_WEIGHT_PRESETS["default"]
+        self._learned_leaf_fn = None
+        if self.leaf_model_path in LEAF_WEIGHT_PRESETS:
+            self._leaf_weights = LEAF_WEIGHT_PRESETS[self.leaf_model_path]
+        elif self.leaf_model_path is not None:
+            raw_payload = json.loads(Path(self.leaf_model_path).read_text(encoding="utf-8"))
+            if raw_payload.get("kind") == "causal_weights":
+                merged = dict(LEAF_WEIGHT_PRESETS["default"])
+                merged.update(raw_payload["weights"])
+                self._leaf_weights = merged
+            else:
+                from catanatron.players.planner_value import LearnedPlannerValueModel
+
+                self._learned_leaf_fn = LearnedPlannerValueModel.load(
+                    self.leaf_model_path
+                ).make_leaf_fn()
         self.decision_stats = {
             "decisions": 0,
             "choice_decisions": 0,
@@ -1053,6 +1230,36 @@ class ColonistPlannerPlayer(Player):
             "immediate_wins_found": 0,
             "latencies_ms": [],
         }
+
+    def _eval_leaf(
+        self,
+        game: "Game",
+        color: Color,
+        *,
+        is_end_of_turn: bool = True,
+        cached_p7: float | None = None,
+    ) -> float:
+        if self._learned_leaf_fn is None:
+            return colonist_1v1_leaf_value(
+                game,
+                color,
+                is_end_of_turn=is_end_of_turn,
+                cached_p7=cached_p7,
+                weights=self._leaf_weights,
+            )
+        learned = self._learned_leaf_fn(
+            game, color, is_end_of_turn=is_end_of_turn, cached_p7=cached_p7
+        )
+        if abs(learned) >= TERMINAL_WIN_SCORE or self.leaf_blend >= 1.0:
+            return learned
+        heuristic = colonist_1v1_leaf_value(
+            game,
+            color,
+            is_end_of_turn=is_end_of_turn,
+            cached_p7=cached_p7,
+            weights=self._leaf_weights,
+        )
+        return self.leaf_blend * learned + (1.0 - self.leaf_blend) * heuristic
 
     def _best_initial_road_after_settlement(
         self, after_sett: "Game", acting_color: Color
@@ -1094,7 +1301,11 @@ class ColonistPlannerPlayer(Player):
     ) -> float:
         """Exact snake-draft alpha-beta minimax over remaining initial placements."""
         if not game.state.is_initial_build_phase or game.winning_color() is not None:
-            return _opening_completion_value(game, self.color)
+            if self._learned_leaf_fn is not None:
+                return self._eval_leaf(game, self.color, is_end_of_turn=False)
+            return _opening_completion_value(
+                game, self.color, weights=self._leaf_weights
+            )
 
         acting_color = game.state.current_color()
         maximizing = acting_color == self.color
@@ -1110,13 +1321,15 @@ class ColonistPlannerPlayer(Player):
         k_limit = {4: 6, 3: 6, 2: 7, 1: 10}.get(remaining_setts, 6)
 
         if game.state.current_prompt == ActionPrompt.BUILD_INITIAL_SETTLEMENT:
-            ranked = sorted(
+            port_slots = 3 if self.port_aware_opening else 0
+            ranked = _select_opening_candidates(
+                game,
+                acting_color,
                 actions,
-                key=lambda a: _static_setup_candidate_score(
-                    game, acting_color, a.value
-                ),
-                reverse=True,
-            )[:k_limit]
+                k_limit,
+                port_slots=port_slots,
+                weights=self._leaf_weights,
+            )
             children = []
             for sett_action in ranked:
                 after_sett = game.copy()
@@ -1162,13 +1375,15 @@ class ColonistPlannerPlayer(Player):
             )
             remaining_setts = max(1, 2 * len(game.state.colors) - total_setts)
             k_limit = {4: 7, 3: 8, 2: 10, 1: 20}.get(remaining_setts, 8)
-            ranked = sorted(
+            port_slots = 4 if self.port_aware_opening else 0
+            ranked = _select_opening_candidates(
+                game,
+                self.color,
                 playable_actions,
-                key=lambda a: _static_setup_candidate_score(
-                    game, self.color, a.value
-                ),
-                reverse=True,
-            )[:k_limit]
+                k_limit,
+                port_slots=port_slots,
+                weights=self._leaf_weights,
+            )
 
             best_action = ranked[0]
             best_score = float("-inf")
@@ -1252,6 +1467,60 @@ class ColonistPlannerPlayer(Player):
         copied.execute(action, validate_action=False)
         return copied
 
+    def _decide_optimal_discard(
+        self, game: "Game", playable_actions: list["Action"]
+    ) -> "Action":
+        """Exact global multi-card discard search over the 5 resource buckets."""
+        player_index = game.state.color_to_index[self.color]
+        remaining = int(game.state.discard_counts[player_index])
+        if remaining <= 1:
+            return self._decide_simple_deterministic(
+                game, playable_actions, is_end_of_turn=False
+            )
+
+        hand = get_player_freqdeck(game.state, self.color)
+        legal_by_res = {action.value: action for action in playable_actions}
+        # Enumerate all valid discard multisets summing to ``remaining`` (typically 10-40).
+        base_copy = game.copy()
+        ps = base_copy.state.player_state
+        my_key = player_key(base_copy.state, self.color)
+        res_keys = [f"{my_key}_{r}_IN_HAND" for r in RESOURCES]
+        orig_counts = [int(hand[i]) for i in range(5)]
+
+        best_score = float("-inf")
+        best_discard: tuple[int, ...] | None = None
+
+        def _search(idx: int, left: int, chosen: list[int]) -> None:
+            nonlocal best_score, best_discard
+            if idx == 4:
+                if 0 <= left <= orig_counts[4]:
+                    chosen[4] = left
+                    for i in range(5):
+                        ps[res_keys[i]] = orig_counts[i] - chosen[i]
+                    val = self._eval_leaf(
+                        base_copy, self.color, is_end_of_turn=False
+                    )
+                    if val > best_score:
+                        best_score = val
+                        best_discard = tuple(chosen)
+                return
+            # Upper/lower bounds on how many of resource idx we can discard.
+            rest_cap = sum(orig_counts[idx + 1 :])
+            lo = max(0, left - rest_cap)
+            hi = min(orig_counts[idx], left)
+            for d in range(lo, hi + 1):
+                chosen[idx] = d
+                _search(idx + 1, left - d, chosen)
+
+        _search(0, remaining, [0, 0, 0, 0, 0])
+        if best_discard is not None:
+            for idx, r in enumerate(RESOURCES):
+                if best_discard[idx] > 0 and r in legal_by_res:
+                    return legal_by_res[r]
+        return self._decide_simple_deterministic(
+            game, playable_actions, is_end_of_turn=False
+        )
+
     def _decide_simple_deterministic(
         self,
         game: "Game",
@@ -1264,7 +1533,7 @@ class ColonistPlannerPlayer(Player):
         for action in playable_actions:
             copy_game = game.copy()
             copy_game.execute(action, validate_action=False)
-            score = colonist_1v1_leaf_value(
+            score = self._eval_leaf(
                 copy_game, self.color, is_end_of_turn=is_end_of_turn
             )
             if score > best_score:
@@ -1283,14 +1552,18 @@ class ColonistPlannerPlayer(Player):
             (a for a in playable_actions if a.action_type == ActionType.ROLL),
             playable_actions[0],
         )
-        baseline = colonist_1v1_leaf_value(game, self.color, is_end_of_turn=False)
+        baseline = self._eval_leaf(game, self.color, is_end_of_turn=False)
         best_action = roll_action
         best_score = baseline
 
         for action in playable_actions:
             if action.action_type == ActionType.PLAY_KNIGHT_CARD:
                 knight_score = _score_public_knight_before_or_during_turn(
-                    game, self.color, is_pre_roll=True, opp_belief=opp_belief
+                    game,
+                    self.color,
+                    is_pre_roll=True,
+                    opp_belief=opp_belief,
+                    weights=self._leaf_weights,
                 )
                 if knight_score > best_score:
                     best_score = knight_score
@@ -1350,7 +1623,7 @@ class ColonistPlannerPlayer(Player):
         if end_turn is not None:
             end_copy = game.copy()
             end_copy.execute(end_turn, validate_action=False)
-            best_score = colonist_1v1_leaf_value(
+            best_score = self._eval_leaf(
                 end_copy, self.color, is_end_of_turn=True, cached_p7=cached_p7
             )
             best_action = end_turn
@@ -1365,14 +1638,22 @@ class ColonistPlannerPlayer(Player):
         for action in playable_actions:
             if action.action_type == ActionType.BUY_DEVELOPMENT_CARD:
                 val = _score_public_buy_dev_card(
-                    game, self.color, action, cached_p7=cached_p7
+                    game,
+                    self.color,
+                    action,
+                    cached_p7=cached_p7,
+                    leaf_fn=self._eval_leaf,
                 )
                 if val > best_score:
                     best_score = val
                     best_action = action
             elif action.action_type == ActionType.PLAY_KNIGHT_CARD:
                 val = _score_public_knight_before_or_during_turn(
-                    game, self.color, is_pre_roll=False, opp_belief=opp_belief
+                    game,
+                    self.color,
+                    is_pre_roll=False,
+                    opp_belief=opp_belief,
+                    weights=self._leaf_weights,
                 )
                 if val > best_score:
                     best_score = val
@@ -1388,6 +1669,7 @@ class ColonistPlannerPlayer(Player):
                     baseline_end_turn,
                     opp_belief=opp_belief,
                     cached_p7=cached_p7,
+                    weights=self._leaf_weights,
                 )
                 if val > best_score:
                     best_score = val
@@ -1440,7 +1722,7 @@ class ColonistPlannerPlayer(Player):
                     )
 
                     if not child.state.is_road_building:
-                        end_val = colonist_1v1_leaf_value(
+                        end_val = self._eval_leaf(
                             child, self.color, is_end_of_turn=True, cached_p7=cached_p7
                         )
                         prev = best_end_by_root.get(chosen_root)
@@ -1460,15 +1742,28 @@ class ColonistPlannerPlayer(Player):
                         )
                         if buy_dev is not None:
                             buy_val = _score_public_buy_dev_card(
-                                child, self.color, buy_dev, cached_p7=cached_p7
+                                child,
+                                self.color,
+                                buy_dev,
+                                cached_p7=cached_p7,
+                                leaf_fn=self._eval_leaf,
                             )
                             if buy_val > best_score:
                                 best_score = buy_val
                                 best_action = chosen_root
 
-                    rank_val = colonist_1v1_leaf_value(
-                        child, self.color, is_end_of_turn=False, cached_p7=cached_p7
-                    )
+                    # Reuse end_val as rank_val whenever discard penalty is zero
+                    # (cutting leaf evaluations in half on <=9-card turns!).
+                    if (
+                        not child.state.is_road_building
+                        and player_num_resource_cards(child.state, self.color)
+                        <= int(getattr(child.state, "discard_limit", 7))
+                    ):
+                        rank_val = end_val
+                    else:
+                        rank_val = self._eval_leaf(
+                            child, self.color, is_end_of_turn=False, cached_p7=cached_p7
+                        )
                     next_candidates.append(
                         (rank_val, tie_counter, child, chosen_root, new_sold)
                     )
@@ -1530,9 +1825,7 @@ class ColonistPlannerPlayer(Player):
         elif prompt == ActionPrompt.BUILD_INITIAL_ROAD:
             selected = self._decide_initial_road(game, playable_actions)
         elif prompt == ActionPrompt.DISCARD:
-            selected = self._decide_simple_deterministic(
-                game, playable_actions, is_end_of_turn=False
-            )
+            selected = self._decide_optimal_discard(game, playable_actions)
         else:
             opp_belief = (
                 estimate_opponent_hand_belief(game, self.color)
@@ -1554,6 +1847,7 @@ class ColonistPlannerPlayer(Player):
                         action,
                         opp_belief=opp_belief,
                         opp_roll_probs=opp_roll_probs,
+                        weights=self._leaf_weights,
                     ),
                 )
             elif any(a.action_type == ActionType.ROLL for a in playable_actions):

@@ -559,15 +559,39 @@ round 62. V2 (`P`, adding opening minimax + public card counter) beat V1 60/100 
 round 64, and beat the retained run-55 `N:` wrapper 48/50 (`96.0%`, `+7.38` VP) on dev
 round 65. Experimental V3 (`opponent_lookahead=True`) lost 44/100 (`-0.85` VP) to V2 on dev
 round 66 and was kept opt-in (`opponent_lookahead=False` default). On locked `final` round 18
-with Wilson lower-bound gates, `P` (V2) passed all 4 gates: `R/W/VP/F = 100/100/100/92.0%`
+with Wilson lower-bound gates, `P` (V2) passed all 4 fast-battery gates: `R/W/VP/F = 100/100/100/92.0%`
 (`46/50` vs `F`, 95% CI `[81.2%, 96.8%]`, `+5.98` VP, seats `96%/88%`, weighted score `0.915`),
-plus `19/20` (`95.0%`, `+6.55` VP) vs `AB:2`.
+plus `19/20` (`95.0%`, 95% CI `[76.4%, 99.1%]`, `+6.55` VP, seats `100%/90%`) vs `AB:2`
+and `20/20` (`100.0%`, 95% CI `[83.9%, 100.0%]`, `+11.55` VP, seats `100%/100%`) vs `M:200`.
 
 Run `63` ran a small end-to-end neural distillation pilot from 200 `P,P` games (31,663 choice
 rows, `public_derived` features). Legal-CE BC reached `57.75%` test top-1 (`82.1%` top-3)
 and `R/W/VP/F = 98/96/90/8%` (weighted `0.472`), and 82k fixed-ReLU PPO steps lifted it
 cleanly to `98/94/94/12%` (weighted `0.494`, zero forgetting), validating the full
 `P` → `public_derived` BC → ReLU PPO pipeline for larger-scale training.
+
+Runs `64`–`65` delivered a **6.56× engine & planner speedup** (`State.copy()` and `Board.copy()`
+replaced `pickle.loads(pickle.dumps(...))` / `copy.deepcopy(...)` with direct comprehensions,
+`Board.longest_acyclic_path` replaced NetworkX DFS with precomputed integer bitmask DFS,
+and `colonist_planner.py` eliminated redundant copies/leaf evaluations; 6 `P,P` games dropped
+from `25.31s` to `3.86s`, `~0.64s/game`) plus exact global multi-card 7-discard search
+(`_decide_optimal_discard`). On 100 fresh dev round-78 games vs `F`, the accelerated `P`
+scored `94/100` (`94.0%`, 95% CI `[87.5%, 97.2%]`, `+6.45` VP, seats `96%/92%`) in `59.7s`
+(`0.60s/game`). Three follow-up evaluator/opening treatments were then tested
+head-to-head against `P` V2 and rejected under strict held-out discipline:
+- **Run `64` (offline self-play value models, `planner_value.py`):** 400 games (`300 P,P + 100 P,F`,
+  64,989 states) improved held-out win-probability AUC from `0.7938` (heuristic) to `0.8444`
+  (linear) and `0.8498` (MLP), yet collapsed in gameplay vs `P` V2 on dev rounds 68–70
+  (`8/100` linear, `2/100` MLP, `19/100` 0.7-blend) due to offline causal confounding
+  (negative learned weights on unspent safe cards and open buildable sites). A hand-crafted
+  causal `ows` preset scored `98/200` (`49.0%`, `-0.05` VP) on dev round 71 (rejected).
+- **Run `65` (port-aware opening minimax & online bounded causal weight search):** Reserving
+  explicit port slots in `_opening_minimax` scored `99/200` (`49.5%`, `-0.01` VP) on dev
+  round 72 (neutral, kept opt-in `port_aware_opening=False`). A 4-generation `(1+4)` bounded
+  antithetic search over 11 monotonic causal weights (`colonist_1v1_tune_planner_weights.py`,
+  dev rounds 73–76) overfit 30-game selection rounds and lost its fresh 100-game held-out
+  confirmation (`44/100`, `-0.87` VP, dev round 77) -> rejected; calibrated `default` weights
+  remain retained.
 
 ## Record a corrected result
 

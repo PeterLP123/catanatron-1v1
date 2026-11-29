@@ -1,5 +1,3 @@
-import pickle
-import copy
 from collections import defaultdict
 from typing import Any, Set, Dict, Tuple, List
 import functools
@@ -24,6 +22,22 @@ STATIC_GRAPH = nx.Graph()
 for tile in base_map.tiles.values():
     STATIC_GRAPH.add_nodes_from(tile.nodes.values())
     STATIC_GRAPH.add_edges_from(tile.edges.values())
+
+# Precomputed adjacency & edge bitmasks for fast road-length DFS without NetworkX overhead.
+_CANONICAL_EDGE_BIT: Dict[Tuple[int, int], int] = {
+    tuple(sorted(edge)): (1 << idx) for idx, edge in enumerate(STATIC_GRAPH.edges())
+}
+_STATIC_ADJACENCY: Dict[int, Tuple[Tuple[int, Tuple[int, int], int], ...]] = {
+    node: tuple(
+        (
+            neighbor,
+            tuple(sorted((node, neighbor))),
+            _CANONICAL_EDGE_BIT[tuple(sorted((node, neighbor)))],
+        )
+        for neighbor in STATIC_GRAPH.neighbors(node)
+    )
+    for node in STATIC_GRAPH.nodes()
+}
 
 
 @functools.lru_cache(1)
@@ -135,10 +149,11 @@ class Board:
 
                     # Update longest road by plowed player. Compare again with all
                     self.road_lengths[edge_color] = max(
-                        *[
-                            len(longest_acyclic_path(self, component, edge_color))
+                        (
+                            _longest_acyclic_path_length(self, component, edge_color)
                             for component in self.connected_components[edge_color]
-                        ]
+                        ),
+                        default=0,
                     )
                     self.road_color, self.road_length = max(
                         self.road_lengths.items(), key=lambda e: e[1]
@@ -221,7 +236,7 @@ class Board:
 
         # find longest path on component under question
         previous_road_color = self.road_color
-        candidate_length = len(longest_acyclic_path(self, component, color))
+        candidate_length = _longest_acyclic_path_length(self, component, color)
         self.road_lengths[color] = max(self.road_lengths[color], candidate_length)
         if candidate_length >= 5 and candidate_length > self.road_length:
             self.road_color = color
@@ -301,8 +316,12 @@ class Board:
         board.map = self.map  # reuse since its immutable
         board.buildings = self.buildings.copy()
         board.roads = self.roads.copy()
-        board.connected_components = pickle.loads(
-            pickle.dumps(self.connected_components)
+        board.connected_components = defaultdict(
+            list,
+            {
+                color: [comp.copy() for comp in comps]
+                for color, comps in self.connected_components.items()
+            },
         )
         board.board_buildable_ids = self.board_buildable_ids.copy()
         board.road_lengths = self.road_lengths.copy()
@@ -311,10 +330,13 @@ class Board:
 
         board.robber_coordinate = self.robber_coordinate
         board.buildable_subgraph = self.buildable_subgraph
-        board.buildable_edges_cache = copy.deepcopy(self.buildable_edges_cache)
-        board.player_port_resources_cache = copy.deepcopy(
-            self.player_port_resources_cache
-        )
+        board.buildable_edges_cache = {
+            color: edges.copy() for color, edges in self.buildable_edges_cache.items()
+        }
+        board.player_port_resources_cache = {
+            color: ports.copy()
+            for color, ports in self.player_port_resources_cache.items()
+        }
         return board
 
     # ===== Helper functions
@@ -347,34 +369,52 @@ class Board:
         return self.get_edge_color(edge) == color
 
 
-def longest_acyclic_path(board: Board, node_set: Set[int], color: Color):
-    paths = []
+def _longest_acyclic_path_length(board: Board, node_set: Set[int], color: Color) -> int:
+    """Fast zero-allocation bitmask DFS returning exact longest acyclic road length."""
+    roads = board.roads
+    buildings = board.buildings
+    best = 0
+
+    def dfs(node: int, visited_mask: int, depth: int) -> None:
+        nonlocal best
+        if depth > best:
+            best = depth
+        for neighbor, edge, bit in _STATIC_ADJACENCY[node]:
+            if visited_mask & bit:
+                continue
+            if roads.get(edge) != color:
+                continue
+            b = buildings.get(neighbor)
+            if b is not None and b[0] != color:
+                continue
+            dfs(neighbor, visited_mask | bit, depth + 1)
+
     for start_node in node_set:
-        # do DFS when reach leaf node, stop and add to paths
-        paths_from_this_node = []
-        agenda: List[Tuple[int, Any]] = [(start_node, [])]
-        while len(agenda) > 0:
-            node, path_thus_far = agenda.pop()
+        dfs(start_node, 0, 0)
+    return best
 
-            able_to_navigate = False
-            for neighbor_node in STATIC_GRAPH.neighbors(node):
-                edge = tuple(sorted((node, neighbor_node)))
 
-                # Must travel on a friendly road.
-                if not board.is_friendly_road(edge, color):
-                    continue
+def longest_acyclic_path(board: Board, node_set: Set[int], color: Color):
+    roads = board.roads
+    buildings = board.buildings
+    best_path: List[Tuple[int, int]] = []
 
-                # Can't expand past an enemy node.
-                if board.is_enemy_node(neighbor_node, color):
-                    continue
+    def dfs(node: int, visited_mask: int, path: List[Tuple[int, int]]) -> None:
+        nonlocal best_path
+        if len(path) > len(best_path):
+            best_path = path.copy()
+        for neighbor, edge, bit in _STATIC_ADJACENCY[node]:
+            if visited_mask & bit:
+                continue
+            if roads.get(edge) != color:
+                continue
+            b = buildings.get(neighbor)
+            if b is not None and b[0] != color:
+                continue
+            path.append(edge)
+            dfs(neighbor, visited_mask | bit, path)
+            path.pop()
 
-                if edge not in path_thus_far:
-                    agenda.append((neighbor_node, path_thus_far + [edge]))
-                    able_to_navigate = True
-
-            if not able_to_navigate:  # then it is leaf node
-                paths_from_this_node.append(path_thus_far)
-
-        paths.extend(paths_from_this_node)
-
-    return max(paths, key=len)
+    for start_node in node_set:
+        dfs(start_node, 0, [])
+    return best_path
