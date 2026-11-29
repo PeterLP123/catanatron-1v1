@@ -280,7 +280,7 @@ def padded_decision_columns(
         candidates = candidate_values[row]
         if candidates is None:
             continue
-        candidates = list(map(float, candidates))
+        candidates = [float("nan") if v is None else float(v) for v in candidates]
         if candidates and len(candidates) != len(actions):
             raise ValueError(
                 f"Candidate values must align with legal actions at row {row}: "
@@ -821,15 +821,18 @@ class DecisionMetricAccumulator:
                     and len(legal) > 1
                 ):
                     values = np.asarray(candidates, dtype=float)
-                    span = float(values.max() - values.min())
-                    chosen = float(values[int(order[0])])
-                    regret = (float(values.max()) - chosen) / span if span > 0 else 0.0
-                    self.regret_sum += regret
-                    self.regret_rows += 1
-                    if action_types is not None:
-                        family = int(action_types[i])
-                        self.family_regret_sum[family] += regret
-                        self.family_regret_rows[family] += 1
+                    if np.all(np.isfinite(values)):
+                        span = float(values.max() - values.min())
+                        chosen = float(values[int(order[0])])
+                        regret = (
+                            (float(values.max()) - chosen) / span if span > 0 else 0.0
+                        )
+                        self.regret_sum += regret
+                        self.regret_rows += 1
+                        if action_types is not None:
+                            family = int(action_types[i])
+                            self.family_regret_sum[family] += regret
+                            self.family_regret_rows[family] += 1
 
     def compute(self) -> dict[str, Any]:
         result: dict[str, Any] = {"rows": self.rows}

@@ -593,6 +593,27 @@ head-to-head against `P` V2 and rejected under strict held-out discipline:
   confirmation (`44/100`, `-0.87` VP, dev round 77) -> rejected; calibrated `default` weights
   remain retained.
 
+Run `66` scaled the `P` → `public_derived` neural distillation pipeline (`512×512` ReLU MLP,
+`768,332` parameters, zero search at inference) to **4,100 games (`597,048` genuine choice rows)**:
+3,200 `P,P` games (`511,347` rows) + 900 `P`-labelled DAgger games (`600` vs `F` + `300` vs `P`,
+`85,701` rows; enabled `P` in `validate_teacher_spec` and fixed `[None, ...]` candidate-value
+handling in `bc_training.py` so `--no-candidate-scores` DAgger shards no longer emit fake
+`mean_regret=0.0`). On the matched 200-game `dev` round-82 showdown vs `F`:
+- `bc_all_4100g_w1/bc.pt` (scratch equal-weight BC on all 4,100g, SHA-256 `199dd3f66ff5`): **`135/200` (`67.5%`, `+1.72` VP, seats `66%/69%`)** — selected
+- `bc/bc.pt` (3,200g `P,P` BC, SHA-256 `3d8bf72873a1`): `125/200` (`62.5%`, `+1.53` VP; `124/200` on dev round 81)
+- `ppo_dagger1` (204k-step fixed-ReLU PPO from `bc_dagger1_fixed`, SHA-256 `2554b350ce69`): `123/200` (`61.5%`, `+1.19` VP — `+7.5` pts over its `54.0%` `bc_dagger1_fixed` parent with `explained_variance` `0.83–0.85` and zero forgetting)
+- `bc_soup` (`50/50` soup of `bc` + `bc_dagger1_fixed`): `120/200` (`60.0%`, `+0.97` VP)
+- `ppo_from_bc` (204k-step fixed-ReLU PPO from `bc`): `118/200` (`59.0%`, `+0.17` VP)
+- `bc_dagger1_fixed` (`augmentation_weight=2.0`): `108/200` (`54.0%`, `+0.40` VP)
+
+On **locked `final` round 19**, the selected pure neural policy `T:runs/66-p-distill-3200g/bc_all_4100g_w1/bc.pt`
+(zero search at inference, `<0.3ms/move`) achieved:
+- `R / W / VP` (`n=200` each): **`200/200` (`100.0%`, `+12.59` VP) / `200/200` (`100.0%`, `+12.37` VP) / `200/200` (`100.0%`, `+12.17` VP)** — PASS (Wilson LB `98.1%`)
+- `F` (`n=200`): **`114/200` (`57.0%`, 95% CI `[50.1%, 63.7%]`, `+0.71` VP, seats `60%/54%`, weighted `0.763`)** — first pure neural policy to beat `F` (`>50%` lower bound; passes 52% point gate, 1.9 pts shy of the 52% Wilson LB gate; `+23` pts over Run 32's `~34%` pure neural baseline)
+- `AB:2` (`n=20`): **`13/20` (`65.0%`, 95% CI `[43.3%, 81.9%]`, `+2.40` VP, seats `50%/80%`)**
+- `M:200` (`n=20`): **`17/20` (`85.0%`, 95% CI `[64.0%, 94.8%]`, `+7.95` VP, seats `90%/80%`)** — PASS (Wilson LB `64.0%`)
+- Head-to-head vs prior retained PUCT champion Run-55 `N:` (`dev` round 83, `n=50`): **`39/50` (`78.0%`, 95% CI `[64.8%, 87.2%]`, `+3.40` VP, seats `72%/84%`)**
+
 ## Record a corrected result
 
 ```bash

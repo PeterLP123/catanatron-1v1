@@ -874,3 +874,36 @@ def test_bc_rejects_dataset_action_or_rules_schema_drift(tmp_path, hash_name):
 
     with pytest.raises(ValueError, match=hash_name):
         _resolve_dataset_paths([dataset], expected_schema=expected)
+
+
+def test_none_candidate_values_do_not_crash_or_emit_zero_regret():
+    from catanatron.gym.bc_training import (
+        DecisionMetricAccumulator,
+        padded_decision_columns,
+    )
+
+    legal = [[1, 3], [0, 2, 4]]
+    candidates = [[None, None], [None, None, None]]
+    legal_idx, legal_mask, values, value_mask = padded_decision_columns(
+        legal, candidates
+    )
+    assert legal_idx.shape == (2, 3)
+    assert bool(legal_mask[0, 1]) and not bool(legal_mask[0, 2])
+    assert not bool(value_mask.any())
+    assert torch.all(values == 0.0)
+
+    acc = DecisionMetricAccumulator()
+    logits = np.array(
+        [[0.0, 2.0, 0.0, 1.0, 0.0], [1.0, 0.0, 3.0, 0.0, 0.5]], dtype=np.float32
+    )
+    acc.update(
+        logits,
+        np.array([1, 2], dtype=np.int64),
+        num_legal=np.array([2, 3], dtype=np.int64),
+        legal_actions=legal,
+        candidate_values=candidates,
+    )
+    metrics = acc.compute()
+    assert metrics["legal_top1_accuracy"] == pytest.approx(1.0)
+    assert "mean_regret" not in metrics
+    assert "regret_rows" not in metrics

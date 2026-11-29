@@ -73,7 +73,7 @@ def test_isolated_teacher_rng_does_not_perturb_behavior_stream():
     assert np.random.random() == expected_numpy
 
 
-@pytest.mark.parametrize("spec", ["F", "F:C", "M", "M:25", "M:25:False:base_fn"])
+@pytest.mark.parametrize("spec", ["F", "F:C", "P", "P:10:4", "M", "M:25", "M:25:False:base_fn"])
 def test_teacher_validation_accepts_f_and_fixed_simulation_mcts(spec):
     validate_teacher_spec(spec)
 

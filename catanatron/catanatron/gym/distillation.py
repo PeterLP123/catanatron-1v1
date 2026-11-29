@@ -121,7 +121,7 @@ def _checkpoint_path_from_spec(spec: str) -> str | None:
 
 
 def validate_teacher_spec(spec: str) -> None:
-    """Accept F or fixed-simulation MCTS teachers only.
+    """Accept F, ColonistPlanner (P), or fixed-simulation MCTS teachers only.
 
     Wall-clock MCTS budgets are intentionally rejected: machine load changes
     how many simulations fit in a time budget, so the resulting labels are not
@@ -130,8 +130,8 @@ def validate_teacher_spec(spec: str) -> None:
 
     parts = spec.split(":")
     code = parts[0]
-    if code not in {"F", "M"}:
-        raise ValueError("teacher must be F or fixed-simulation MCTS (M:...)")
+    if code not in {"F", "M", "P"}:
+        raise ValueError("teacher must be F, P, or fixed-simulation MCTS (M:...)")
     if code == "M":
         if len(parts) > 5:
             raise ValueError(f"Invalid MCTS teacher spec: {spec!r}")
