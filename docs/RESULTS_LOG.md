@@ -654,6 +654,20 @@ set a new pure-neural record on **locked `final` round 21** (weighted score **`0
 - Direct head-to-head vs Run `67` (`dev` round 87, `n=200`): **`109/200` (`54.5%`, `+1.06` VP, seats `57%/52%`)**
 - Direct head-to-head vs `P` (`dev` round 88, `n=50`): `11/50` (`22.0%`, `-3.12` VP, seats `20%/24%`)
 
+Run `69` wired cached CPU loading of SB3 `MaskablePPO` `.zip` value heads directly into
+`ColonistPlannerPlayer` (`P:10:4:1:1:0:<ppo.zip>:<alpha>`) as an additive residual
+(`base + alpha * V_ppo`) on end-of-turn and opening-completion leaves, using Run `68`'s
+1.43M-step on-policy PPO critic (`f9ba9fdf878b`, verified bitwise hidden-info invariant
+`diff=0.00e+00` and monotonic on safe cards `0 -> 6 -> 9`, avoiding Run `64`'s offline
+confounding). A `dev` round 89–90 sweep (`n=100–120` mirrored vs `P`) showed a smooth
+inverted-U peaking at `alpha=3.0` (`75/120 = 62.5%`, `+1.64` VP; `alpha=5.0 -> 55.8%`,
+`alpha=6.0 -> 51.7%`, `alpha=8.0 -> 49.2%`, `PureNeuralBeam -> 19.0%`). However, fresh
+held-out confirmation at `alpha=3.0` showed selection-sweep uplift rather than a
+statistically significant leap over `P`:
+- Strictly held-out head-to-head vs `P` (`dev` round 91 `n=200`: `111/200 = 55.5%`, `+0.54` VP, seats `53%/58%`; `dev` round 92 `n=200`: `100/200 = 50.0%`, `+0.24` VP, seats `60%/40%`): combined **`211/400` (`52.8%`, 95% CI `[47.8%, 57.6%]`, `+0.39` VP)** — marginally positive (`~+19 Elo`) but CI crosses `50%` and adds ~`2.6x` game latency (`~1.68s/g` vs `~0.64s/g`).
+- Locked `final` round 22 (`R/W/VP/F` `n=100`, `AB:2` `n=20`, `M:200` `n=20`): **`R/W/VP = 100/100` each (`100.0%`)**, **`F = 89/100` (`89.0%`, CI `[81.4%, 93.7%]`, `+6.14` VP, seats `90%/88%`)**, **`AB:2 = 18/20` (`90.0%`, `+6.45` VP, seats `100%/80%`)**, **`M:200 = 20/20` (`100.0%`, `+11.50` VP)** — `4/4` strict Wilson lower-bound gates passed, weighted score **`0.917`**.
+- **Verdict:** Retain `.zip` PPO-critic residual support in `ColonistPlannerPlayer` as an opt-in capability (`leaf_model_path=None` default); do **not** promote above default `P` (`1924 Elo`), which remains faster and statistically tied on `n=400`. The key bottleneck is off-policy critic mismatch (Run `68`'s critic was trained on `22%-vs-P` trajectories rather than `P`'s own play) and lack of multi-turn lookahead.
+
 ## Record a corrected result
 
 ```bash

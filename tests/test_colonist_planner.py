@@ -424,3 +424,83 @@ def test_causal_weights_json_loads_and_is_hidden_info_invariant(tmp_path):
     assert p.decide(g0, list(g0.playable_actions)) == p.decide(
         g1, list(g1.playable_actions)
     )
+
+
+def test_ppo_critic_zip_residual_is_hidden_info_invariant(tmp_path):
+    import gymnasium as gym
+    import numpy as np
+    from sb3_contrib import MaskablePPO
+
+    from catanatron.features import get_feature_ordering
+    from catanatron.gym.model_schema import (
+        build_model_schema,
+        checkpoint_schema_path,
+        write_model_schema,
+    )
+
+    obs_dim = len(get_feature_ordering(2, "BASE", feature_profile="public_derived"))
+
+    class _DummyEnv(gym.Env):
+        def __init__(self):
+            self.observation_space = gym.spaces.Box(
+                low=-1e6, high=1e6, shape=(obs_dim,), dtype=np.float32
+            )
+            self.action_space = gym.spaces.Discrete(2)
+
+        def reset(self, *, seed=None, options=None):
+            return np.zeros(obs_dim, dtype=np.float32), {}
+
+        def step(self, action):
+            return np.zeros(obs_dim, dtype=np.float32), 0.0, True, False, {}
+
+    model = MaskablePPO(
+        "MlpPolicy",
+        _DummyEnv(),
+        n_steps=8,
+        batch_size=8,
+        n_epochs=1,
+        policy_kwargs={"net_arch": [32, 32]},
+        device="cpu",
+    )
+    zip_path = tmp_path / "tiny_ppo.zip"
+    model.save(str(zip_path))
+    write_model_schema(
+        checkpoint_schema_path(zip_path),
+        build_model_schema(
+            map_type="BASE",
+            player_colors=(Color.BLUE, Color.RED),
+            feature_profile="public_derived",
+            human_visible_obs=False,
+        ),
+    )
+
+    # CLI spec parsing should wire up the cached PPO critic residual.
+    players = parse_cli_string(f"P:10:4:1:1:0:{zip_path}:3.0,F")
+    hybrid = players[0]
+    assert isinstance(hybrid, ColonistPlannerPlayer)
+    assert hybrid._ppo_critic_fn is not None
+    assert hybrid.leaf_blend == pytest.approx(3.0)
+
+    baseline = ColonistPlannerPlayer(Color.BLUE)
+    game, _, _ = _advance_past_setup(seed=61)
+    g0 = game.copy()
+    g1 = game.copy()
+    _scramble_hidden_opponent_state(g0, Color.RED, variant=0)
+    _scramble_hidden_opponent_state(g1, Color.RED, variant=1)
+
+    # Exact hidden-info invariance on both end-of-turn leaf and decide().
+    v0 = hybrid._eval_leaf(g0, Color.BLUE, is_end_of_turn=True)
+    v1 = hybrid._eval_leaf(g1, Color.BLUE, is_end_of_turn=True)
+    assert v0 == pytest.approx(v1)
+    assert hybrid.decide(g0, list(g0.playable_actions)) == hybrid.decide(
+        g1, list(g1.playable_actions)
+    )
+
+    # Residual is applied on end-of-turn leaves and skipped on mid-turn ranking leaves.
+    base_mid = baseline._eval_leaf(g0, Color.BLUE, is_end_of_turn=False)
+    hyb_mid = hybrid._eval_leaf(g0, Color.BLUE, is_end_of_turn=False)
+    assert hyb_mid == pytest.approx(base_mid)
+
+    base_end = baseline._eval_leaf(g0, Color.BLUE, is_end_of_turn=True)
+    v_ppo = hybrid._ppo_critic_fn(g0, Color.BLUE)
+    assert v0 == pytest.approx(base_end + 3.0 * v_ppo)

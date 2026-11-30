@@ -1177,6 +1177,65 @@ def _score_public_knight_before_or_during_turn(
     return best_score
 
 
+@functools.lru_cache(maxsize=8)
+def _load_ppo_critic(model_path: str):
+    """Load and cache an SB3 MaskablePPO value head on CPU for residual leaf scoring."""
+    import torch
+    from sb3_contrib import MaskablePPO  # type: ignore[import-untyped]
+
+    from catanatron.features import create_sample, get_feature_ordering
+    from catanatron.gym.model_schema import (
+        checkpoint_schema_path,
+        read_model_schema,
+    )
+    from catanatron.players.learned import _preserve_inference_loader_rng
+
+    resolved = str(Path(model_path).expanduser().resolve())
+    with _preserve_inference_loader_rng():
+        model = MaskablePPO.load(resolved, device="cpu")
+    stored_schema = getattr(model, "catanatron_model_schema", None)
+    if stored_schema is None:
+        stored_schema = read_model_schema(checkpoint_schema_path(resolved))
+    stored_obs = (stored_schema or {}).get("observation", {})
+    feature_profile = str(stored_obs.get("feature_profile", "public_derived"))
+    human_visible_obs = bool(stored_obs.get("human_visible_obs", False))
+    feature_names = tuple(
+        get_feature_ordering(2, "BASE", feature_profile=feature_profile)
+    )
+    expected_dim = int(model.observation_space.shape[0])
+    if len(feature_names) != expected_dim:
+        for fallback_profile in ("raw", "public_derived"):
+            cand = tuple(
+                get_feature_ordering(2, "BASE", feature_profile=fallback_profile)
+            )
+            if len(cand) == expected_dim:
+                feature_profile = fallback_profile
+                feature_names = cand
+                break
+        else:
+            raise ValueError(
+                f"PPO critic {model_path!r} expects obs dim {expected_dim}, "
+                f"got {len(feature_names)} for profile {feature_profile!r}"
+            )
+    policy = model.policy
+    policy.eval()
+
+    def _eval_ppo_value(game: "Game", color: Color) -> float:
+        sample = create_sample(game, color, feature_profile=feature_profile)
+        if human_visible_obs and "P0_ACTUAL_VPS" in sample:
+            sample["P0_ACTUAL_VPS"] = get_visible_victory_points(game.state, color)
+        obs = np.fromiter(
+            (sample[k] for k in feature_names),
+            dtype=np.float32,
+            count=len(feature_names),
+        )
+        with torch.inference_mode():
+            obs_t = torch.from_numpy(obs).unsqueeze(0)
+            return float(policy.predict_values(obs_t).item())
+
+    return _eval_ppo_value
+
+
 class ColonistPlannerPlayer(Player):
     """Hidden-info-safe Colonist 1v1 opening minimax + same-turn beam planner."""
 
@@ -1207,8 +1266,13 @@ class ColonistPlannerPlayer(Player):
         self.leaf_blend = float(leaf_blend)
         self._leaf_weights = LEAF_WEIGHT_PRESETS["default"]
         self._learned_leaf_fn = None
+        self._ppo_critic_fn = None
         if self.leaf_model_path in LEAF_WEIGHT_PRESETS:
             self._leaf_weights = LEAF_WEIGHT_PRESETS[self.leaf_model_path]
+        elif self.leaf_model_path is not None and self.leaf_model_path.lower().endswith(
+            ".zip"
+        ):
+            self._ppo_critic_fn = _load_ppo_critic(self.leaf_model_path)
         elif self.leaf_model_path is not None:
             raw_payload = json.loads(Path(self.leaf_model_path).read_text(encoding="utf-8"))
             if raw_payload.get("kind") == "causal_weights":
@@ -1240,13 +1304,21 @@ class ColonistPlannerPlayer(Player):
         cached_p7: float | None = None,
     ) -> float:
         if self._learned_leaf_fn is None:
-            return colonist_1v1_leaf_value(
+            base = colonist_1v1_leaf_value(
                 game,
                 color,
                 is_end_of_turn=is_end_of_turn,
                 cached_p7=cached_p7,
                 weights=self._leaf_weights,
             )
+            if (
+                self._ppo_critic_fn is not None
+                and is_end_of_turn
+                and abs(base) < TERMINAL_WIN_SCORE
+                and self.leaf_blend != 0.0
+            ):
+                return base + self.leaf_blend * self._ppo_critic_fn(game, color)
+            return base
         learned = self._learned_leaf_fn(
             game, color, is_end_of_turn=is_end_of_turn, cached_p7=cached_p7
         )
@@ -1303,9 +1375,16 @@ class ColonistPlannerPlayer(Player):
         if not game.state.is_initial_build_phase or game.winning_color() is not None:
             if self._learned_leaf_fn is not None:
                 return self._eval_leaf(game, self.color, is_end_of_turn=False)
-            return _opening_completion_value(
+            val = _opening_completion_value(
                 game, self.color, weights=self._leaf_weights
             )
+            if (
+                self._ppo_critic_fn is not None
+                and abs(val) < TERMINAL_WIN_SCORE
+                and self.leaf_blend != 0.0
+            ):
+                val += self.leaf_blend * self._ppo_critic_fn(game, self.color)
+            return val
 
         acting_color = game.state.current_color()
         maximizing = acting_color == self.color
