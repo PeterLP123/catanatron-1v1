@@ -638,6 +638,22 @@ Wilson lower-bound gates** (weighted score **`0.818`**):
 - `AB:2` (`n=20`): `9/20` (`45.0%`, 95% CI `[25.8%, 65.8%]`, `-1.25` VP, seats `60%/30%`)
 - Head-to-head vs prior retained PUCT champion Run-55 `N:` (`dev` round 86, `n=50`): **`43/50` (`86.0%`, 95% CI `[73.8%, 93.0%]`, `+4.32` VP, seats `88%/84%`)**
 
+Run `68` continued **1,024,000 fixed-ReLU PPO steps** (`1,433,600` total) directly from
+Run `67`'s `768×768` checkpoint using the new **`p_league` curriculum** (`40%` self-play
+league + `27.5% P` + `27.5% F` + `5% VP`), gentle forward-KL anchor to Run `67`
+(`bc_anchor_coef=0.03`), and `lr=2e-5` (`explained_variance` `0.85–0.88`, zero forgetting).
+The selected pure neural champion `L:runs/68-ppo-p-league-1m/colonist_maskable_ppo.zip`
+(SHA-256 `f9ba9fdf878b`, zero search at inference, `0.22 ms/choice`, published at
+[`docs/results/68-ppo-p-league-1m-final.json`](results/68-ppo-p-league-1m-final.json))
+set a new pure-neural record on **locked `final` round 21** (weighted score **`0.839`**,
+**`4/4` strict Wilson lower-bound gates passed**, beating every playable opponent `>= 70%`):
+- `R / W / VP` (`n=200` each): **`200/200` (`100.0%`, `+12.74` VP) / `200/200` (`100.0%`, `+12.55` VP) / `200/200` (`100.0%`, `+12.56` VP)** — PASS (Wilson LB `98.1%`)
+- **`F` (`n=200`):** **`144/200` (`72.0%`, 95% CI `[65.4%, 77.8%]`, `+3.14` VP, seats `70%/74%`, `1664 Elo`)** — **PASS** (Wilson LB `65.4% >= 52%`, **+13.4 pts** above the strict lower-bound gate; `+4.0` pts / `+0.95` VP over Run `67`)
+- **`M:200` (`n=20`):** **`20/20` (`100.0%`, 95% CI `[83.9%, 100.0%]`, `+11.60` VP, seats `100%/100%`)** — **PASS** (Wilson LB `83.9%`)
+- **`AB:2` (`n=20`):** **`14/20` (`70.0%`, 95% CI `[48.1%, 85.5%]`, `+2.55` VP, seats `70%/70%`)** — **+25 pts** over Run `67` (`45.0%`)
+- Direct head-to-head vs Run `67` (`dev` round 87, `n=200`): **`109/200` (`54.5%`, `+1.06` VP, seats `57%/52%`)**
+- Direct head-to-head vs `P` (`dev` round 88, `n=50`): `11/50` (`22.0%`, `-3.12` VP, seats `20%/24%`)
+
 ## Record a corrected result
 
 ```bash

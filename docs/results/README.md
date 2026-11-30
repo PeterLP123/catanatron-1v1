@@ -109,6 +109,14 @@ Published corrected evidence:
   gates), it passed all 4/4 gates (`R/W/VP = 200/200` each, `F = 136/200 = 68.0%`, 95% CI
   `[61.2%, 74.1%]`, `+2.19` VP, seats `68%/68%`, weighted score `0.818`) and beat `M:200`
   `20/20` (`100.0%`, `+10.20` VP).
+- [`68-ppo-p-league-1m-final.json`](68-ppo-p-league-1m-final.json): **accepted** new pure
+  neural champion (`768×768` ReLU MLP, zero search at inference, `0.22 ms/choice`),
+  continuing 1,024,000 fixed-ReLU PPO steps from Run 67 on the `p_league` curriculum
+  (`F` + `P` + self-play league, `bc_anchor_coef=0.03`, `lr=2e-5`). On locked `final` round
+  21 (`n=200` per opponent, Wilson lower-bound gates), it passed all 4/4 gates (`R/W/VP =
+  200/200` each, `F = 144/200 = 72.0%`, 95% CI `[65.4%, 77.8%]`, `+3.14` VP, seats
+  `70%/74%`, weighted score `0.839`), shut out `M:200` `20/20` (`+11.60` VP), beat `AB:2`
+  `14/20` (`70.0%`, `+2.55` VP), and beat Run 67 `109/200` (`54.5%`, `+1.06` VP).
 
 Pre-2026-07-12 reports remain provisional and must be re-evaluated; do not
 hand-author JSON here to preserve a legacy number.

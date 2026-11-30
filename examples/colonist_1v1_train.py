@@ -817,8 +817,12 @@ def main(argv: list[str] | None = None) -> None:
 
     if args.bc_anchor_coef < 0:
         p.error("--bc-anchor-coef must be non-negative")
-    if args.bc_anchor_coef > 0 and args.bc_checkpoint is None:
-        p.error("--bc-anchor-coef requires --bc-checkpoint")
+    if (
+        args.bc_anchor_coef > 0
+        and args.bc_checkpoint is None
+        and args.resume_checkpoint is None
+    ):
+        p.error("--bc-anchor-coef requires --bc-checkpoint or --resume-checkpoint")
     if args.critic_warmup_steps < 0:
         p.error("--critic-warmup-steps must be non-negative")
     if args.bc_checkpoint is not None and args.activation != "relu":
@@ -1071,7 +1075,36 @@ def main(argv: list[str] | None = None) -> None:
 
     if args.resume_checkpoint is not None:
         tracker.phase("loading_resume", checkpoint=str(args.resume_checkpoint))
-        model = MaskablePPO.load(str(args.resume_checkpoint), env=env, seed=args.seed)
+        if args.bc_anchor_coef > 0:
+            lr_value = float(args.learning_rate)
+            model = AnchoredMaskablePPO.load(
+                str(args.resume_checkpoint),
+                env=env,
+                seed=args.seed,
+                custom_objects={
+                    "bc_anchor_coef": float(args.bc_anchor_coef),
+                    "critic_warmup_steps": int(args.critic_warmup_steps),
+                    "learning_rate": lr_value,
+                    "lr_schedule": lambda _: lr_value,
+                },
+            )
+            model.bc_anchor_coef = float(args.bc_anchor_coef)
+            model.critic_warmup_steps = int(args.critic_warmup_steps)
+            model.set_anchor_from_current_policy()
+            tracker.update_manifest(
+                bc_anchor={
+                    "coefficient": args.bc_anchor_coef,
+                    "direction": "forward_kl_reference_to_current",
+                    "legal_actions_only": True,
+                    "actor_only": True,
+                    "reference_checkpoint": str(args.resume_checkpoint),
+                    "reference_sha256": sha256_file(args.resume_checkpoint),
+                }
+            )
+        else:
+            model = MaskablePPO.load(
+                str(args.resume_checkpoint), env=env, seed=args.seed
+            )
         resume_schema = getattr(model, "catanatron_model_schema", None)
         if resume_schema is None:
             resume_schema = read_model_schema(

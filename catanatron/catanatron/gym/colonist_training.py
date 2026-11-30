@@ -838,6 +838,26 @@ CURRICULUM_PRESETS: dict[str, CurriculumSchedule] = {
             ),
         )
     ),
+    "p_league": CurriculumSchedule(
+        stages=(
+            CurriculumStage(
+                0,
+                league_weight=0.25,
+                teacher_weight=0.70,
+                baseline_weight=0.05,
+                teacher_codes=("F", "P"),
+                baseline_code="VP",
+            ),
+            CurriculumStage(
+                400_000,
+                league_weight=0.40,
+                teacher_weight=0.55,
+                baseline_weight=0.05,
+                teacher_codes=("F", "P"),
+                baseline_code="VP",
+            ),
+        )
+    ),
 }
 
 

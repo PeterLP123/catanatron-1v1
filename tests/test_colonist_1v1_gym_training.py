@@ -307,6 +307,11 @@ def test_curriculum_schedule_changes_weights():
     assert f_heavy.stage_for(0).teacher_codes == ("F",)
     assert f_heavy.stage_for(0).teacher_weight >= 0.75
 
+    p_league = curriculum_from_name("p_league")
+    assert p_league.stage_for(0).teacher_codes == ("F", "P")
+    assert p_league.stage_for(0).league_weight == pytest.approx(0.25)
+    assert p_league.stage_for(500_000).league_weight == pytest.approx(0.40)
+
 
 def test_mixed_opponent_factory_uses_live_league_fallback():
     league = MagicMock()

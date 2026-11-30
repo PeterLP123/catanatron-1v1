@@ -22,6 +22,21 @@ The retained project contains:
 
 The upstream React UI, Flask API, database replay service, experimental package, hosted documentation, deployment files, and cloud scripts are intentionally excluded. This fork has a small CPU GitHub Actions workflow for installed-package, lint, and test checks.
 
+## Performance highlights
+
+All evaluations use the Colonist 1v1 preset (15 VP, balanced dice, friendly robber, discard limit 9) and enforce the repository's **hidden-information boundary** (zero access to opponent hand composition, hidden dev cards, hidden VPs, opponent 7-discard identities, or dev-deck order).
+
+![Elo progression across Runs 22–68](docs/assets/elo_over_experiments.png)
+
+| Agent | Mode | `R / W / VP` | `F` (Locked `final`) | `M:200` | `AB:2` | Elo (`F = 1500`) | Speed |
+|---|---|---:|---:|---:|---:|---:|---:|
+| Run 33 DAgger BC *(prior neural best)* | Pure neural (`512×512`) | `96–100%` | `32.4%` (`259/800`) | — | — | `1372` | `0.22 ms` |
+| Run 55 `N:` *(prior champion)* | Neural + PUCT | `96/98/100%` | `38.0%` (`19/50`) | — | — | `1415` | `1.75 ms` |
+| **Run 68 PPO** *(pure neural champ)* | **Pure neural (`768×768`, 1M `p_league`, zero search)** | **`100/100/100%`** | **`72.0%` (`144/200`, `+3.14` VP)** | **`100%` (`20/20`)** | **`70%` (`14/20`)** | **`1664`** | **`0.22 ms`** |
+| **`ColonistPlannerPlayer` (`P`)** *(search champ)* | **Hidden-info beam + opening minimax** | **`100/100/100%`** | **`92.0%` (`46/50`, `+5.98` VP)** | **`100%` (`20/20`)** | **`95%` (`19/20`)** | **`1924`** | **`6.06 ms`** |
+
+See the 1-page [Elo progression PDF](docs/ELO_PROGRESSION.pdf), validated artifacts under [`docs/results/`](docs/results/README.md), and the full [results log](docs/RESULTS_LOG.md).
+
 ## Quick start
 
 Python 3.11 or newer is required.
@@ -55,31 +70,32 @@ make smoke RUN_DIR=runs/smoke
 
 ## Training a bot
 
-The supported workflow is teacher games, behavioral cloning/DAgger, optional PPO, then a fixed
-evaluation protocol. Current project evidence keeps PPO paused until a supervised candidate first
-beats the retained checkpoint without forgetting its weaker-opponent performance.
+The supported workflow is hidden-info-safe teacher games (`P,P`), behavioral cloning / `P`-labelled DAgger (`public_derived` features), fixed-`ReLU` anchored MaskablePPO with critic warmup (`f_heavy` / `p_league` curricula), and locked lower-bound evaluation.
 
 ```bash
-# 1. Generate teacher trajectories.
+# 1. Generate teacher trajectories from ColonistPlannerPlayer (P).
 python examples/colonist_1v1_generate_data.py \
-  --num 5000 --teachers F,F --output data/c1_ff
+  --num 1000 --teachers P,P --choices-only --feature-profile public_derived \
+  --output data/p_v2
 
 # 2. Pre-train the policy on legal teacher choices.
 python examples/colonist_1v1_bc.py \
-  --data-dir data/c1_ff --epochs 10 --loss legal_ce \
+  --data-dir data/p_v2 --feature-profile public_derived --loss legal_ce \
+  --hidden 768 768 --epochs 20 --batch-size 4096 \
   --out runs/my_bot/bc.pt --run-dir runs/my_bot
 
-# 3. Optional future refinement; keep paused under the current project evidence.
+# 3. Fine-tune with fixed-ReLU anchored MaskablePPO (critic warmup + p_league).
 python examples/colonist_1v1_train.py \
-  --preset standard --run-dir runs/my_bot \
-  --bc-checkpoint runs/my_bot/bc.pt --tensorboard
+  --timesteps 409600 --run-dir runs/my_bot/ppo \
+  --bc-checkpoint runs/my_bot/bc.pt --hidden 768 768 --activation relu \
+  --critic-warmup-steps 32768 --bc-anchor-coef 0.08 --learning-rate 3e-5 \
+  --curriculum p_league --mixed-league --feature-profile public_derived
 
-# 4. Evaluate the BC checkpoint against the milestone opponent battery.
+# 4. Evaluate on locked final seeds with Wilson lower-bound gates.
 python examples/colonist_1v1_evaluate.py \
-  --agent T:runs/my_bot/bc.pt \
-  --protocol milestone --gates --eval-kind final \
-  --gate-mode lower_bound \
-  --report runs/my_bot/final_benchmark.json
+  --agent L:runs/my_bot/ppo/colonist_maskable_ppo.zip \
+  --protocol fast --num-games 200 --gates --eval-kind final \
+  --gate-mode lower_bound --report runs/my_bot/final_benchmark.json
 ```
 
 If you run the optional PPO step, evaluate it with `--agent L:runs/my_bot/colonist_maskable_ppo.zip`.
@@ -120,6 +136,7 @@ Player specifications are accepted by `catanatron-play` and the evaluation scrip
 | `W` | Build-weighted random baseline |
 | `VP` | Immediate victory-point greedy baseline |
 | `F` | Hand-crafted value-function player |
+| `P` | Hidden-info-safe Colonist 1v1 planner (opening minimax + beam + public card counter) |
 | `G:N` | Greedy player using `N` playouts per action |
 | `M:N` | Monte Carlo tree search with `N` simulations |
 | `AB:D` | Alpha-beta search to depth `D` |
