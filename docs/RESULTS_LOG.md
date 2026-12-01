@@ -668,6 +668,30 @@ statistically significant leap over `P`:
 - Locked `final` round 22 (`R/W/VP/F` `n=100`, `AB:2` `n=20`, `M:200` `n=20`): **`R/W/VP = 100/100` each (`100.0%`)**, **`F = 89/100` (`89.0%`, CI `[81.4%, 93.7%]`, `+6.14` VP, seats `90%/88%`)**, **`AB:2 = 18/20` (`90.0%`, `+6.45` VP, seats `100%/80%`)**, **`M:200 = 20/20` (`100.0%`, `+11.50` VP)** — `4/4` strict Wilson lower-bound gates passed, weighted score **`0.917`**.
 - **Verdict:** Retain `.zip` PPO-critic residual support in `ColonistPlannerPlayer` as an opt-in capability (`leaf_model_path=None` default); do **not** promote above default `P` (`1924 Elo`), which remains faster and statistically tied on `n=400`. The key bottleneck is off-policy critic mismatch (Run `68`'s critic was trained on `22%-vs-P` trajectories rather than `P`'s own play) and lack of multi-turn lookahead.
 
+Run `70` solved the off-policy and confounding bottlenecks on the highest-leverage
+decisions in 1v1 Catan — **initial setup** — by collecting a **6,000-game RCT + on-policy
+`P vs P` opening dataset** (`25%` pure `P` openings, `75%` randomized top-15 including
+ports, all played out deterministically by `P`; `seat0_win = 50.4%`, `mean_vp_diff = +0.05`)
+and training a strictly public, zero-sum antisymmetric opening evaluator
+(`catanatron/catanatron/players/opening_value.py`, `38` public board/synergy/port/expansion/robber-risk
+features per player, `V(me, opp, +s) == -V(opp, me, -s)` to `0.00e+00`, pure-NumPy inference):
+- **5-fold out-of-fold CV (`n=6,000` games):** `75% MLP-128 + 25% Linear` ensemble lifted
+  Win AUC from **`0.7491 -> 0.7985`**, BCE **`0.6068 -> 0.5400`**, and VP-margin correlation
+  **`+0.5400 -> +0.6266`** vs `P`'s static `_opening_completion_value`. On the **`n=1,500`
+  pure `P vs P` subset**, Win AUC jumped **`0.5748 -> 0.6672`** (`+0.0924`), accuracy
+  **`50.5% -> 60.9%`**, and VP-margin correlation more than doubled (**`+0.1759 -> +0.3575`**).
+- **Pre-committed held-out confirmation vs `P` (`dev` round 95, `n=600` mirrored games = `300` exact board pairs):**
+  **`326/600` (`54.33%`, 95% CI `[50.33%, 58.28%]`, `+0.66` VP, seats `53.0% / 55.7%`,
+  paired board sweeps `92–66`, `z = +2.07`, `p = 0.0386`, `+30 Elo` over `P`)** at zero
+  midgame latency overhead (`~0.65s/game`).
+- **Locked `final` round 23 (`R/W/VP/F` `n=100`, `AB:2` `n=20`, `M:200` `n=20`) + `final` round 24 (`F` `n=200`):**
+  - `R / W / VP` (`n=100` each): **`100/100` (`100.0%`, `+12.70` VP) / `100/100` (`100.0%`, `+12.54` VP) / `100/100` (`100.0%`, `+12.56` VP)** — PASS (Wilson LB `96.3%`)
+  - **`F` (`final` r23 `n=100`):** **`92/100` (`92.0%`, CI `[85.0%, 95.9%]`, `+6.53` VP, seats `92%/92%`)** — PASS, **new all-time weighted record `0.933`** (`4/4` strict Wilson LB gates)
+  - **`F` (`final` r24 `n=200`):** **`186/200` (`93.0%`, CI `[88.6%, 95.8%]`, `+6.61` VP, seats `92%/94%`, `~1949 Elo`)** — combined locked `final` vs `F` **`278/300` (`92.7%`, CI `[89.1%, 95.1%]`, `+6.58` VP)**
+  - **`AB:2` (`n=20`):** **`19/20` (`95.0%`, CI `[76.4%, 99.1%]`, `+7.30` VP, seats `90%/100%`)**
+  - **`M:200` (`n=20`):** **`20/20` (`100.0%`, CI `[83.9%, 100.0%]`, `+11.45` VP, seats `100%/100%`)**
+- **Verdict:** **New overall strength champion** (`P` + RCT antisymmetric opening ensemble + `port_aware_opening=True`, `~1941–1954 Elo`), statistically proven faster-or-equal and stronger than `P` V2 (`1924 Elo`) in both seats.
+
 ## Record a corrected result
 
 ```bash

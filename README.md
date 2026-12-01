@@ -26,14 +26,17 @@ The upstream React UI, Flask API, database replay service, experimental package,
 
 All evaluations use the Colonist 1v1 preset (15 VP, balanced dice, friendly robber, discard limit 9) and enforce the repository's **hidden-information boundary** (zero access to opponent hand composition, hidden dev cards, hidden VPs, opponent 7-discard identities, or dev-deck order).
 
-![Elo progression across Runs 22–68](docs/assets/elo_over_experiments.png)
+![Elo progression across Runs 22–70](docs/assets/elo_over_experiments.png)
 
 | Agent | Mode | `R / W / VP` | `F` (Locked `final`) | `M:200` | `AB:2` | Elo (`F = 1500`) | Speed |
 |---|---|---:|---:|---:|---:|---:|---:|
 | Run 33 DAgger BC *(prior neural best)* | Pure neural (`512×512`) | `96–100%` | `32.4%` (`259/800`) | — | — | `1372` | `0.22 ms` |
 | Run 55 `N:` *(prior champion)* | Neural + PUCT | `96/98/100%` | `38.0%` (`19/50`) | — | — | `1415` | `1.75 ms` |
 | **Run 68 PPO** *(pure neural champ)* | **Pure neural (`768×768`, 1M `p_league`, zero search)** | **`100/100/100%`** | **`72.0%` (`144/200`, `+3.14` VP)** | **`100%` (`20/20`)** | **`70%` (`14/20`)** | **`1664`** | **`0.22 ms`** |
-| **`ColonistPlannerPlayer` (`P`)** *(search champ)* | **Hidden-info beam + opening minimax** | **`100/100/100%`** | **`92.0%` (`46/50`, `+5.98` VP)** | **`100%` (`20/20`)** | **`95%` (`19/20`)** | **`1924`** | **`6.06 ms`** |
+| `ColonistPlannerPlayer` (`P` V2) | Hidden-info beam + heuristic opening | `100/100/100%` | `92.0%` (`46/50`, `+5.98` VP) | `100%` (`20/20`) | `95%` (`19/20`) | `1924` | `6.06 ms` |
+| **Run 70 `P` + RCT Opening Net** *(overall champ)* | **Beam + antisymmetric 5-fold opening value** | **`100/100/100%`** | **`92.7%` (`278/300`, `+6.58` VP)** | **`100%` (`20/20`)** | **`95%` (`19/20`)** | **`1941–1954`** | **`6.1 ms`** |
+
+*(Run 70 also beat `P` V2 head-to-head **`326/600` (`54.3%`, CI `[50.3%, 58.3%]`, `+0.66` VP, `+30 Elo`, `92–66` board sweeps)** on pre-committed held-out mirrored games.)*
 
 See the 1-page [Elo progression PDF](docs/ELO_PROGRESSION.pdf), validated artifacts under [`docs/results/`](docs/results/README.md), and the full [results log](docs/RESULTS_LOG.md).
 

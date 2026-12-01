@@ -504,3 +504,71 @@ def test_ppo_critic_zip_residual_is_hidden_info_invariant(tmp_path):
     base_end = baseline._eval_leaf(g0, Color.BLUE, is_end_of_turn=True)
     v_ppo = hybrid._ppo_critic_fn(g0, Color.BLUE)
     assert v0 == pytest.approx(base_end + 3.0 * v_ppo)
+
+
+def test_opening_value_model_is_antisymmetric_and_hidden_info_invariant(tmp_path):
+    import json
+    import numpy as np
+
+    from catanatron.players.opening_value import (
+        NUM_OPENING_PLAYER_FEATURES,
+        OPENING_PLAYER_FEATURE_NAMES,
+        AntisymmetricOpeningValueModel,
+        extract_opening_pair_features,
+    )
+
+    in_dim = 3 * NUM_OPENING_PLAYER_FEATURES + 1
+    rng = np.random.default_rng(7)
+    w1 = (rng.normal(0.0, 0.1, size=(in_dim, 8))).tolist()
+    b1 = np.zeros(8).tolist()
+    w2 = (rng.normal(0.0, 0.1, size=(8, 1))).tolist()
+    b2 = [0.0]
+
+    model_path = tmp_path / "opening_mlp.json"
+    model_path.write_text(
+        json.dumps(
+            {
+                "kind": "opening_value",
+                "arch": "mlp",
+                "feature_names": list(OPENING_PLAYER_FEATURE_NAMES),
+                "mean": [0.0] * NUM_OPENING_PLAYER_FEATURES,
+                "std": [1.0] * NUM_OPENING_PLAYER_FEATURES,
+                "layers": [
+                    {"weight": w1, "bias": b1},
+                    {"weight": w2, "bias": b2},
+                ],
+                "output_scale": 10.0,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    game, _, _ = _advance_past_setup(seed=73)
+    g0 = game.copy()
+    g1 = game.copy()
+    _scramble_hidden_opponent_state(g0, Color.RED, variant=0)
+    _scramble_hidden_opponent_state(g1, Color.RED, variant=1)
+
+    x0_me, x0_opp, s0 = extract_opening_pair_features(g0, Color.BLUE)
+    x1_me, x1_opp, s1 = extract_opening_pair_features(g1, Color.BLUE)
+    assert np.allclose(x0_me, x1_me)
+    assert np.allclose(x0_opp, x1_opp)
+    assert s0 == s1
+
+    model = AntisymmetricOpeningValueModel.load(str(model_path))
+    v_blue_0 = model.evaluate(g0, Color.BLUE)
+    v_blue_1 = model.evaluate(g1, Color.BLUE)
+    v_red_0 = model.evaluate(g0, Color.RED)
+    assert v_blue_0 == pytest.approx(v_blue_1)
+    # Exact zero-sum antisymmetry: V(BLUE) == -V(RED).
+    assert v_blue_0 == pytest.approx(-v_red_0, abs=1e-6)
+
+    # CLI spec loads and executes full opening minimax cleanly.
+    players = parse_cli_string(f"P:10:4:1:1:0:{model_path}:1.0:1,F")
+    p_open = players[0]
+    assert isinstance(p_open, ColonistPlannerPlayer)
+    assert p_open._opening_value_model is not None
+    assert p_open.port_aware_opening is True
+    fresh_game = create_colonist_1v1_game([p_open, ValueFunctionPlayer(Color.RED)], seed=73)
+    chosen = p_open.decide(fresh_game, list(fresh_game.playable_actions))
+    assert chosen in fresh_game.playable_actions

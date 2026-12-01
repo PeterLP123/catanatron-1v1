@@ -1267,6 +1267,7 @@ class ColonistPlannerPlayer(Player):
         self._leaf_weights = LEAF_WEIGHT_PRESETS["default"]
         self._learned_leaf_fn = None
         self._ppo_critic_fn = None
+        self._opening_value_model = None
         if self.leaf_model_path in LEAF_WEIGHT_PRESETS:
             self._leaf_weights = LEAF_WEIGHT_PRESETS[self.leaf_model_path]
         elif self.leaf_model_path is not None and self.leaf_model_path.lower().endswith(
@@ -1279,6 +1280,14 @@ class ColonistPlannerPlayer(Player):
                 merged = dict(LEAF_WEIGHT_PRESETS["default"])
                 merged.update(raw_payload["weights"])
                 self._leaf_weights = merged
+            elif raw_payload.get("kind") == "opening_value":
+                from catanatron.players.opening_value import (
+                    AntisymmetricOpeningValueModel,
+                )
+
+                self._opening_value_model = AntisymmetricOpeningValueModel.load(
+                    self.leaf_model_path
+                )
             else:
                 from catanatron.players.planner_value import LearnedPlannerValueModel
 
@@ -1375,6 +1384,14 @@ class ColonistPlannerPlayer(Player):
         if not game.state.is_initial_build_phase or game.winning_color() is not None:
             if self._learned_leaf_fn is not None:
                 return self._eval_leaf(game, self.color, is_end_of_turn=False)
+            if self._opening_value_model is not None:
+                learned_open = self._opening_value_model.evaluate(game, self.color)
+                if self.leaf_blend >= 1.0:
+                    return learned_open
+                base_open = _opening_completion_value(
+                    game, self.color, weights=self._leaf_weights
+                )
+                return self.leaf_blend * learned_open + (1.0 - self.leaf_blend) * base_open
             val = _opening_completion_value(
                 game, self.color, weights=self._leaf_weights
             )

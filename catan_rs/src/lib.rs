@@ -1,0 +1,684 @@
+//! PyO3 Python bindings for the `catan_rs` Colonist 1v1 engine, planner, and belief rollouts.
+
+pub mod actions;
+pub mod dice;
+pub mod planner;
+pub mod state;
+pub mod topology;
+
+use std::time::Instant;
+
+use pyo3::exceptions::PyValueError;
+use pyo3::prelude::*;
+use pyo3::types::{PyDict, PyList, PyTuple};
+use rayon::prelude::*;
+
+use crate::actions::{apply_action, apply_action_with_outcome, generate_actions, ForcedOutcome};
+use crate::dice::FastRng;
+use crate::planner::{
+    choose_fast_rollout_action, choose_planner_action, evaluate_belief_rollouts, leaf_value,
+    play_planner_game,
+};
+use crate::state::{
+    Action, ColonistState, Prompt, DESERT, DEV_KNIGHT, DEV_MONOPOLY, DEV_ROAD_BUILDING, DEV_VP,
+    DEV_YOP, PORT_3TO1,
+};
+use crate::topology::{find_edge_id, find_tile_id, EDGES, NO_IDX, PORT_NODES, TILE_COORDS};
+
+const RES_NAMES: [&str; 5] = ["WOOD", "BRICK", "SHEEP", "WHEAT", "ORE"];
+const DEV_NAMES: [&str; 5] = [
+    "KNIGHT",
+    "YEAR_OF_PLENTY",
+    "MONOPOLY",
+    "ROAD_BUILDING",
+    "VICTORY_POINT",
+];
+
+fn res_name_to_idx(name: &str) -> PyResult<u8> {
+    match name {
+        "WOOD" => Ok(0),
+        "BRICK" => Ok(1),
+        "SHEEP" => Ok(2),
+        "WHEAT" => Ok(3),
+        "ORE" => Ok(4),
+        _ => Err(PyValueError::new_err(format!("Unknown resource: {name}"))),
+    }
+}
+
+fn dev_name_to_idx(name: &str) -> PyResult<u8> {
+    match name {
+        "KNIGHT" => Ok(DEV_KNIGHT as u8),
+        "YEAR_OF_PLENTY" => Ok(DEV_YOP as u8),
+        "MONOPOLY" => Ok(DEV_MONOPOLY as u8),
+        "ROAD_BUILDING" => Ok(DEV_ROAD_BUILDING as u8),
+        "VICTORY_POINT" => Ok(DEV_VP as u8),
+        _ => Err(PyValueError::new_err(format!("Unknown dev card: {name}"))),
+    }
+}
+
+fn action_to_py<'py>(py: Python<'py>, a: Action) -> PyResult<Bound<'py, PyTuple>> {
+    match a {
+        Action::Roll => Ok(("ROLL", py.None()).into_pyobject(py)?),
+        Action::EndTurn => Ok(("END_TURN", py.None()).into_pyobject(py)?),
+        Action::BuildSettlement(n) => Ok(("BUILD_SETTLEMENT", n).into_pyobject(py)?),
+        Action::BuildRoad(eid) => {
+            let (u, v) = EDGES[eid as usize];
+            Ok(("BUILD_ROAD", (u, v)).into_pyobject(py)?)
+        }
+        Action::BuildCity(n) => Ok(("BUILD_CITY", n).into_pyobject(py)?),
+        Action::BuyDevCard => Ok(("BUY_DEVELOPMENT_CARD", py.None()).into_pyobject(py)?),
+        Action::PlayKnight => Ok(("PLAY_KNIGHT_CARD", py.None()).into_pyobject(py)?),
+        Action::PlayRoadBuilding => Ok(("PLAY_ROAD_BUILDING", py.None()).into_pyobject(py)?),
+        Action::PlayMonopoly(r) => Ok(("PLAY_MONOPOLY", RES_NAMES[r as usize]).into_pyobject(py)?),
+        Action::PlayYearOfPlenty(r1, r2) => {
+            if r2 == NO_IDX {
+                Ok(("PLAY_YEAR_OF_PLENTY", (RES_NAMES[r1 as usize],)).into_pyobject(py)?)
+            } else {
+                Ok((
+                    "PLAY_YEAR_OF_PLENTY",
+                    (RES_NAMES[r1 as usize], RES_NAMES[r2 as usize]),
+                )
+                    .into_pyobject(py)?)
+            }
+        }
+        Action::MaritimeTrade(g, rate, ask) => {
+            let mut vals: [Option<&str>; 5] = [None; 5];
+            for slot in vals.iter_mut().take(rate as usize) {
+                *slot = Some(RES_NAMES[g as usize]);
+            }
+            vals[4] = Some(RES_NAMES[ask as usize]);
+            Ok(("MARITIME_TRADE", (vals[0], vals[1], vals[2], vals[3], vals[4])).into_pyobject(py)?)
+        }
+        Action::Discard(r) => Ok(("DISCARD_RESOURCE", RES_NAMES[r as usize]).into_pyobject(py)?),
+        Action::MoveRobber(tid, victim) => {
+            let coord = TILE_COORDS[tid as usize];
+            if victim == NO_IDX {
+                Ok(("MOVE_ROBBER", (coord, py.None())).into_pyobject(py)?)
+            } else {
+                Ok(("MOVE_ROBBER", (coord, victim)).into_pyobject(py)?)
+            }
+        }
+    }
+}
+
+fn py_to_action(kind: &str, value: &Bound<'_, PyAny>) -> PyResult<Action> {
+    match kind {
+        "ROLL" => Ok(Action::Roll),
+        "END_TURN" => Ok(Action::EndTurn),
+        "BUILD_SETTLEMENT" => Ok(Action::BuildSettlement(value.extract::<u8>()?)),
+        "BUILD_ROAD" => {
+            let (u, v): (u8, u8) = value.extract()?;
+            let (a, b) = if u < v { (u, v) } else { (v, u) };
+            let eid = find_edge_id(a, b)
+                .ok_or_else(|| PyValueError::new_err(format!("Invalid edge ({a}, {b})")))?;
+            Ok(Action::BuildRoad(eid))
+        }
+        "BUILD_CITY" => Ok(Action::BuildCity(value.extract::<u8>()?)),
+        "BUY_DEVELOPMENT_CARD" => Ok(Action::BuyDevCard),
+        "PLAY_KNIGHT_CARD" => Ok(Action::PlayKnight),
+        "PLAY_ROAD_BUILDING" => Ok(Action::PlayRoadBuilding),
+        "PLAY_MONOPOLY" => Ok(Action::PlayMonopoly(res_name_to_idx(&value.extract::<String>()?)?)),
+        "PLAY_YEAR_OF_PLENTY" => {
+            let items: Vec<String> = value.extract()?;
+            if items.is_empty() || items.len() > 2 {
+                return Err(PyValueError::new_err("Invalid PLAY_YEAR_OF_PLENTY value"));
+            }
+            let r1 = res_name_to_idx(&items[0])?;
+            let r2 = if items.len() == 2 {
+                res_name_to_idx(&items[1])?
+            } else {
+                NO_IDX
+            };
+            Ok(Action::PlayYearOfPlenty(r1, r2))
+        }
+        "MARITIME_TRADE" => {
+            let items: Vec<Option<String>> = value.extract()?;
+            if items.len() != 5 {
+                return Err(PyValueError::new_err("MARITIME_TRADE expects 5-tuple"));
+            }
+            let give_str = items[0]
+                .as_deref()
+                .ok_or_else(|| PyValueError::new_err("Missing give resource"))?;
+            let ask_str = items[4]
+                .as_deref()
+                .ok_or_else(|| PyValueError::new_err("Missing ask resource"))?;
+            let mut rate = 0u8;
+            for item in &items[..4] {
+                if item.is_some() {
+                    rate += 1;
+                }
+            }
+            Ok(Action::MaritimeTrade(
+                res_name_to_idx(give_str)?,
+                rate,
+                res_name_to_idx(ask_str)?,
+            ))
+        }
+        "DISCARD_RESOURCE" => Ok(Action::Discard(res_name_to_idx(&value.extract::<String>()?)?)),
+        "MOVE_ROBBER" => {
+            let (coord, victim_opt): ((i8, i8, i8), Option<u8>) = value.extract()?;
+            let tid = find_tile_id(coord)
+                .ok_or_else(|| PyValueError::new_err(format!("Invalid tile coord {coord:?}")))?;
+            Ok(Action::MoveRobber(tid, victim_opt.unwrap_or(NO_IDX)))
+        }
+        _ => Err(PyValueError::new_err(format!("Unsupported action type: {kind}"))),
+    }
+}
+
+/// Sync a live Python `catanatron.game.Game` directly into a `ColonistState`.
+fn sync_from_py_game(py_game: &Bound<'_, PyAny>) -> PyResult<ColonistState> {
+    let py_state = py_game.getattr("state")?;
+    let py_board = py_state.getattr("board")?;
+    let py_map = py_board.getattr("map")?;
+    let py_colors = py_state.getattr("colors")?;
+    let color0 = py_colors.get_item(0)?;
+    let color1 = py_colors.get_item(1)?;
+
+    let mut st = ColonistState::new(1);
+    st.vps_to_win = py_game.getattr("vps_to_win")?.extract::<u8>()?;
+    st.discard_limit = py_state.getattr("discard_limit")?.extract::<u8>()?;
+    st.friendly_robber = py_state.getattr("friendly_robber")?.extract::<bool>()?;
+    let dice_mode: String = py_state.getattr("dice_mode")?.extract()?;
+    st.balanced_dice_mode = dice_mode == "balanced";
+
+    // 1. Land tiles (resources & numbers).
+    let land_tiles = py_map.getattr("land_tiles")?;
+    for (tid, &coord) in TILE_COORDS.iter().enumerate() {
+        let tile = land_tiles.get_item(coord)?;
+        let res_obj = tile.getattr("resource")?;
+        if res_obj.is_none() {
+            st.tile_resource[tid] = DESERT;
+            st.tile_number[tid] = 0;
+        } else {
+            let rname: String = res_obj.extract()?;
+            st.tile_resource[tid] = res_name_to_idx(&rname)?;
+            st.tile_number[tid] = tile.getattr("number")?.extract::<u8>()?;
+        }
+    }
+
+    // 2. Ports.
+    st.node_port = [NO_IDX; 54];
+    let port_nodes = py_map.getattr("port_nodes")?;
+    for item in port_nodes.call_method0("items")?.try_iter()? {
+        let pair = item?;
+        let pr_obj = pair.get_item(0)?;
+        let pr_code = if pr_obj.is_none() {
+            PORT_3TO1
+        } else {
+            res_name_to_idx(&pr_obj.extract::<String>()?)?
+        };
+        let nodes = pair.get_item(1)?;
+        for n in nodes.try_iter()? {
+            let nid = n?.extract::<usize>()?;
+            if nid < 54 {
+                st.node_port[nid] = pr_code;
+            }
+        }
+    }
+    for (pi, &(na, _)) in PORT_NODES.iter().enumerate() {
+        st.port_resource[pi] = st.node_port[na as usize];
+    }
+
+    // 3. Robber tile.
+    let rob_coord: (i8, i8, i8) = py_board.getattr("robber_coordinate")?.extract()?;
+    st.robber_tile = find_tile_id(rob_coord).unwrap_or(0);
+
+    // 4. Buildings (settlements & cities) and board_buildable.
+    st.settlements = [0; 2];
+    st.cities = [0; 2];
+    st.board_buildable = (1u64 << 54) - 1;
+    let buildings = py_board.getattr("buildings")?;
+    for item in buildings.call_method0("items")?.try_iter()? {
+        let kv = item?;
+        let nid: u8 = kv.get_item(0)?.extract()?;
+        let val = kv.get_item(1)?;
+        let c = val.get_item(0)?;
+        let btype: String = val.get_item(1)?.extract()?;
+        let pi = if c.eq(&color0)? { 0usize } else { 1usize };
+        if btype == "SETTLEMENT" {
+            st.settlements[pi] |= 1u64 << nid;
+        } else {
+            st.cities[pi] |= 1u64 << nid;
+        }
+        st.board_buildable = crate::state::clear_proximity(st.board_buildable, nid);
+    }
+
+    // Last initial settlement per player from buildings_by_color.
+    let bbc = py_state.getattr("buildings_by_color")?;
+    for (pi, col) in [(0usize, &color0), (1usize, &color1)] {
+        let p_dict = bbc.get_item(col)?;
+        let setts_list: Vec<u8> = p_dict.get_item("SETTLEMENT")?.extract()?;
+        st.last_initial_settlement[pi] = setts_list.last().copied().unwrap_or(NO_IDX);
+    }
+
+    // 5. Roads.
+    st.roads = [0; 2];
+    let py_roads = py_board.getattr("roads")?;
+    for item in py_roads.call_method0("items")?.try_iter()? {
+        let kv = item?;
+        let (u, v): (u8, u8) = kv.get_item(0)?.extract()?;
+        let c = kv.get_item(1)?;
+        let (a, b) = if u < v { (u, v) } else { (v, u) };
+        if let Some(eid) = find_edge_id(a, b) {
+            let pi = if c.eq(&color0)? { 0usize } else { 1usize };
+            st.roads[pi] |= 1u128 << eid;
+        }
+    }
+
+    // 6. Player state dictionary.
+    let ps = py_state.getattr("player_state")?;
+    for pi in 0..2 {
+        let prefix = format!("P{pi}");
+        for r in 0..5 {
+            st.hands[pi][r] = ps.get_item(format!("{prefix}_{}_IN_HAND", RES_NAMES[r]))?.extract()?;
+        }
+        for d in 0..5 {
+            st.devs_in_hand[pi][d] = ps.get_item(format!("{prefix}_{}_IN_HAND", DEV_NAMES[d]))?.extract()?;
+        }
+        for d in 0..4 {
+            st.devs_played[pi][d] = ps.get_item(format!("{prefix}_PLAYED_{}", DEV_NAMES[d]))?.extract()?;
+            st.devs_owned_at_start[pi][d] = ps
+                .get_item(format!("{prefix}_{}_OWNED_AT_START", DEV_NAMES[d]))?
+                .extract()?;
+        }
+        st.visible_vp[pi] = ps.get_item(format!("{prefix}_VICTORY_POINTS"))?.extract()?;
+        st.actual_vp[pi] = ps.get_item(format!("{prefix}_ACTUAL_VICTORY_POINTS"))?.extract()?;
+        st.roads_left[pi] = ps.get_item(format!("{prefix}_ROADS_AVAILABLE"))?.extract()?;
+        st.setts_left[pi] = ps.get_item(format!("{prefix}_SETTLEMENTS_AVAILABLE"))?.extract()?;
+        st.cities_left[pi] = ps.get_item(format!("{prefix}_CITIES_AVAILABLE"))?.extract()?;
+        st.road_len[pi] = ps.get_item(format!("{prefix}_LONGEST_ROAD_LENGTH"))?.extract()?;
+        st.has_rolled[pi] = ps.get_item(format!("{prefix}_HAS_ROLLED"))?.extract()?;
+        st.has_played_dev[pi] = ps
+            .get_item(format!("{prefix}_HAS_PLAYED_DEVELOPMENT_CARD_IN_TURN"))?
+            .extract()?;
+        if ps.get_item(format!("{prefix}_HAS_ROAD"))?.extract::<bool>()? {
+            st.longest_road_holder = pi as u8;
+            st.longest_road_len = st.road_len[pi];
+        }
+        if ps.get_item(format!("{prefix}_HAS_ARMY"))?.extract::<bool>()? {
+            st.largest_army_holder = pi as u8;
+            st.largest_army_len = st.devs_played[pi][DEV_KNIGHT];
+        }
+    }
+
+    // 7. Bank & dev deck.
+    let bank_vec: Vec<u8> = py_state.getattr("resource_freqdeck")?.extract()?;
+    for r in 0..5 {
+        st.bank[r] = bank_vec[r];
+    }
+    let dev_list: Vec<String> = py_state.getattr("development_listdeck")?.extract()?;
+    st.dev_deck = [0; 25];
+    st.dev_deck_len = dev_list.len().min(25) as u8;
+    for (i, name) in dev_list.iter().take(25).enumerate() {
+        st.dev_deck[i] = dev_name_to_idx(name)?;
+    }
+
+    // 8. Turn & prompt state.
+    st.current_player = py_state.getattr("current_player_index")?.extract::<u8>()?;
+    st.current_turn_player = py_state.getattr("current_turn_index")?.extract::<u8>()?;
+    st.is_initial_build = py_state.getattr("is_initial_build_phase")?.extract::<bool>()?;
+    st.is_road_building = py_state.getattr("is_road_building")?.extract::<bool>()?;
+    st.free_roads_left = py_state.getattr("free_roads_available")?.extract::<u8>()?;
+    let dc: Vec<u8> = py_state.getattr("discard_counts")?.extract()?;
+    st.discard_counts = [dc[0], dc[1]];
+    st.num_turns = py_state.getattr("num_turns")?.extract::<u16>()?;
+
+    let prompt_name: String = py_state.getattr("current_prompt")?.getattr("name")?.extract()?;
+    st.prompt = match prompt_name.as_str() {
+        "BUILD_INITIAL_SETTLEMENT" => Prompt::BuildInitialSettlement,
+        "BUILD_INITIAL_ROAD" => Prompt::BuildInitialRoad,
+        "PLAY_TURN" => Prompt::PlayTurn,
+        "DISCARD" => Prompt::Discard,
+        "MOVE_ROBBER" => Prompt::MoveRobber,
+        other => return Err(PyValueError::new_err(format!("Unsupported prompt: {other}"))),
+    };
+
+    // 9. Balanced dice controller sync.
+    let py_dc = py_state.getattr("dice_controller")?;
+    if !py_dc.is_none() {
+        let wdeck = py_dc.getattr("weighted_dice_deck")?;
+        for i in 0..11 {
+            let bucket = wdeck.get_item(i)?;
+            let pairs = bucket.getattr("dice_pairs")?;
+            st.dice.counts[i] = pairs.len()? as u8;
+            st.dice.recent_counts[i] = bucket.getattr("recently_rolled_count")?.extract::<i16>()?;
+        }
+        st.dice.cards_left = py_dc.getattr("cards_left_in_deck")?.extract::<u8>()?;
+        let recent: Vec<u8> = py_dc.getattr("recent_rolls")?.extract()?;
+        st.dice.recent_len = recent.len().min(5) as u8;
+        let offset = recent.len().saturating_sub(5);
+        for (k, &tot) in recent[offset..].iter().enumerate() {
+            st.dice.recent_ring[k] = tot.saturating_sub(2).min(10);
+        }
+        let streak = py_dc.getattr("seven_streak_count")?;
+        let sp = streak.get_item("player_color")?;
+        st.dice.streak_player = if sp.is_none() {
+            NO_IDX
+        } else if sp.eq(&color0)? {
+            0
+        } else {
+            1
+        };
+        st.dice.streak_count = streak.get_item("streak_count")?.extract::<u8>()?;
+
+        let tot_sevens = py_dc.getattr("total_sevens_rolled_by_player")?;
+        st.dice.sevens_by_player = [0, 0];
+        st.dice.player_seen = [false, false];
+        for item in tot_sevens.call_method0("items")?.try_iter()? {
+            let kv = item?;
+            let c = kv.get_item(0)?;
+            let cnt: u16 = kv.get_item(1)?.extract()?;
+            let pi = if c.eq(&color0)? { 0usize } else { 1usize };
+            st.dice.sevens_by_player[pi] = cnt;
+            st.dice.player_seen[pi] = true;
+        }
+    }
+
+    // 10. Sync public belief strictly using Python's `estimate_opponent_hand_belief`
+    //     for both seats (so Rust belief matches Python's hidden-info-safe card counter!).
+    st.belief.total_cards = [st.hand_total(0), st.hand_total(1)];
+    if let Ok(pb_mod) = py_game.py().import("catanatron.players.public_belief") {
+        let est_fn = pb_mod.getattr("estimate_opponent_hand_belief")?;
+        for (viewer_idx, viewer_col) in [(0usize, &color0), (1usize, &color1)] {
+            let opp_idx = 1 - viewer_idx;
+            if let Ok(belief) = est_fn.call1((py_game, viewer_col)) {
+                let exp_dict = belief.getattr("expected")?;
+                for r in 0..5 {
+                    st.belief.expected[opp_idx][r] =
+                        exp_dict.get_item(RES_NAMES[r])?.extract::<f32>()?;
+                }
+                st.belief.is_exact[opp_idx] = belief.getattr("is_exact")?.extract::<bool>()?;
+            }
+        }
+    }
+
+    st.check_winner();
+    Ok(st)
+}
+
+#[pyclass]
+#[derive(Clone)]
+pub struct RustGame {
+    pub state: ColonistState,
+    pub rng: FastRng,
+}
+
+#[pymethods]
+impl RustGame {
+    #[new]
+    #[pyo3(signature = (seed=42))]
+    pub fn new(seed: u64) -> Self {
+        Self {
+            state: ColonistState::new(seed),
+            rng: FastRng::new(seed.wrapping_mul(6364136223846793005).wrapping_add(1)),
+        }
+    }
+
+    #[staticmethod]
+    #[pyo3(signature = (py_game, seed=42))]
+    pub fn from_python_game(py_game: &Bound<'_, PyAny>, seed: u64) -> PyResult<Self> {
+        let state = sync_from_py_game(py_game)?;
+        Ok(Self {
+            state,
+            rng: FastRng::new(seed),
+        })
+    }
+
+    pub fn copy(&self) -> Self {
+        self.clone()
+    }
+
+    pub fn legal_actions<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        let mut acts = Vec::with_capacity(64);
+        generate_actions(&self.state, &mut acts);
+        let list = PyList::empty(py);
+        for a in acts {
+            list.append(action_to_py(py, a)?)?;
+        }
+        Ok(list)
+    }
+
+    #[pyo3(signature = (kind, value=None, forced_roll=None, forced_dev=None, forced_rob=None))]
+    pub fn step(
+        &mut self,
+        py: Python<'_>,
+        kind: &str,
+        value: Option<&Bound<'_, PyAny>>,
+        forced_roll: Option<u8>,
+        forced_dev: Option<&str>,
+        forced_rob: Option<&str>,
+    ) -> PyResult<()> {
+        let val_any = match value {
+            Some(v) => v.clone(),
+            None => py.None().into_bound(py),
+        };
+        let act = py_to_action(kind, &val_any)?;
+        let forced = ForcedOutcome {
+            roll_total: forced_roll,
+            dev_card: match forced_dev {
+                Some(s) => Some(dev_name_to_idx(s)?),
+                None => None,
+            },
+            robbed_resource: match forced_rob {
+                Some(s) => Some(res_name_to_idx(s)?),
+                None => None,
+            },
+        };
+        apply_action_with_outcome(&mut self.state, act, &mut self.rng, forced);
+        Ok(())
+    }
+
+    #[pyo3(signature = (beam_width=10, max_depth=4))]
+    pub fn choose_planner_move<'py>(
+        &self,
+        py: Python<'py>,
+        beam_width: usize,
+        max_depth: usize,
+    ) -> PyResult<Bound<'py, PyTuple>> {
+        let a = choose_planner_action(&self.state, beam_width, max_depth);
+        action_to_py(py, a)
+    }
+
+    #[pyo3(signature = (viewer, is_end_of_turn=true))]
+    pub fn leaf_value(&self, viewer: usize, is_end_of_turn: bool) -> f32 {
+        leaf_value(&self.state, viewer, is_end_of_turn, None)
+    }
+
+    #[pyo3(signature = (viewer, num_rollouts=32, max_turns_ahead=12, seed=42, use_beam_rollout=false))]
+    pub fn rollout_score(
+        &self,
+        py: Python<'_>,
+        viewer: usize,
+        num_rollouts: usize,
+        max_turns_ahead: u16,
+        seed: u64,
+        use_beam_rollout: bool,
+    ) -> (f32, f32) {
+        let st = self.state;
+        py.allow_threads(move || {
+            evaluate_belief_rollouts(&st, viewer, num_rollouts, max_turns_ahead, seed, use_beam_rollout)
+        })
+    }
+
+    pub fn summary<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let d = PyDict::new(py);
+        let st = &self.state;
+        d.set_item("current_player", st.current_player)?;
+        d.set_item("current_turn_player", st.current_turn_player)?;
+        d.set_item(
+            "prompt",
+            match st.prompt {
+                Prompt::BuildInitialSettlement => "BUILD_INITIAL_SETTLEMENT",
+                Prompt::BuildInitialRoad => "BUILD_INITIAL_ROAD",
+                Prompt::PlayTurn => "PLAY_TURN",
+                Prompt::Discard => "DISCARD",
+                Prompt::MoveRobber => "MOVE_ROBBER",
+            },
+        )?;
+        d.set_item("visible_vp", (st.visible_vp[0], st.visible_vp[1]))?;
+        d.set_item("actual_vp", (st.actual_vp[0], st.actual_vp[1]))?;
+        d.set_item(
+            "hands",
+            (
+                st.hands[0].iter().map(|&x| x as u16).collect::<Vec<u16>>(),
+                st.hands[1].iter().map(|&x| x as u16).collect::<Vec<u16>>(),
+            ),
+        )?;
+        d.set_item("bank", st.bank.iter().map(|&x| x as u16).collect::<Vec<u16>>())?;
+        d.set_item("road_len", (st.road_len[0], st.road_len[1]))?;
+        d.set_item("longest_road_holder", if st.longest_road_holder == NO_IDX { None } else { Some(st.longest_road_holder) })?;
+        d.set_item("largest_army_holder", if st.largest_army_holder == NO_IDX { None } else { Some(st.largest_army_holder) })?;
+        d.set_item("robber_coord", TILE_COORDS[st.robber_tile as usize])?;
+        d.set_item("num_turns", st.num_turns)?;
+        d.set_item("dev_deck_len", st.dev_deck_len)?;
+        d.set_item("winner", if st.winner == NO_IDX { None } else { Some(st.winner) })?;
+        d.set_item("p7_p0", st.dice.seven_probability(0))?;
+        d.set_item("p7_p1", st.dice.seven_probability(1))?;
+        Ok(d)
+    }
+}
+
+/// Parallel `rayon` benchmark of full Rust `ColonistPlanner` (`P vs P`) games (GIL released).
+#[pyfunction]
+#[pyo3(signature = (num_games=200, seed=42, beam_width=10, max_depth=4))]
+pub fn benchmark_p_vs_p<'py>(
+    py: Python<'py>,
+    num_games: usize,
+    seed: u64,
+    beam_width: usize,
+    max_depth: usize,
+) -> PyResult<Bound<'py, PyDict>> {
+    let (w0, w1, trunc, turns_sum, elapsed) = py.allow_threads(move || {
+        let t0 = Instant::now();
+        let results: Vec<(u8, u8, u8, u16)> = (0..num_games)
+            .into_par_iter()
+            .map(|i| play_planner_game(seed + (i as u64) * 97, beam_width, max_depth))
+            .collect();
+        let dt = t0.elapsed().as_secs_f64();
+        let mut w0 = 0usize;
+        let mut w1 = 0usize;
+        let mut trunc = 0usize;
+        let mut turns = 0u64;
+        for (w, _, _, t) in results {
+            if w == 0 {
+                w0 += 1;
+            } else if w == 1 {
+                w1 += 1;
+            } else {
+                trunc += 1;
+            }
+            turns += t as u64;
+        }
+        (w0, w1, trunc, turns, dt)
+    });
+
+    let d = PyDict::new(py);
+    d.set_item("games", num_games)?;
+    d.set_item("seat0_wins", w0)?;
+    d.set_item("seat1_wins", w1)?;
+    d.set_item("truncated", trunc)?;
+    d.set_item("mean_turns", (turns_sum as f64) / (num_games.max(1) as f64))?;
+    d.set_item("elapsed_sec", elapsed)?;
+    d.set_item("games_per_sec", (num_games as f64) / elapsed.max(1e-9))?;
+    Ok(d)
+}
+
+/// Parallel `rayon` benchmark of fast rollout policy (`fast vs fast`) games (GIL released).
+#[pyfunction]
+#[pyo3(signature = (num_games=1000, seed=42))]
+pub fn benchmark_fast_rollouts<'py>(
+    py: Python<'py>,
+    num_games: usize,
+    seed: u64,
+) -> PyResult<Bound<'py, PyDict>> {
+    let (w0, w1, trunc, turns_sum, elapsed) = py.allow_threads(move || {
+        let t0 = Instant::now();
+        let results: Vec<(u8, u16)> = (0..num_games)
+            .into_par_iter()
+            .map(|i| {
+                let s = seed + (i as u64) * 97;
+                let mut st = ColonistState::new(s);
+                let mut rng = FastRng::new(s.wrapping_mul(6364136223846793005).wrapping_add(1));
+                let mut ticks = 0u32;
+                while st.winner == NO_IDX && ticks < 2500 {
+                    let a = choose_fast_rollout_action(&st);
+                    apply_action(&mut st, a, &mut rng);
+                    ticks += 1;
+                }
+                (st.winner, st.num_turns)
+            })
+            .collect();
+        let dt = t0.elapsed().as_secs_f64();
+        let mut w0 = 0usize;
+        let mut w1 = 0usize;
+        let mut trunc = 0usize;
+        let mut turns = 0u64;
+        for (w, t) in results {
+            if w == 0 {
+                w0 += 1;
+            } else if w == 1 {
+                w1 += 1;
+            } else {
+                trunc += 1;
+            }
+            turns += t as u64;
+        }
+        (w0, w1, trunc, turns, dt)
+    });
+
+    let d = PyDict::new(py);
+    d.set_item("games", num_games)?;
+    d.set_item("seat0_wins", w0)?;
+    d.set_item("seat1_wins", w1)?;
+    d.set_item("truncated", trunc)?;
+    d.set_item("mean_turns", (turns_sum as f64) / (num_games.max(1) as f64))?;
+    d.set_item("elapsed_sec", elapsed)?;
+    d.set_item("games_per_sec", (num_games as f64) / elapsed.max(1e-9))?;
+    Ok(d)
+}
+
+/// Evaluate a batch of Python candidate `Game` states in parallel using strictly hidden-info-safe
+/// Rust belief-sampled multi-turn rollouts! Returns list of `(win_prob, mean_score)`.
+#[pyfunction]
+#[pyo3(signature = (py_games, viewer, num_rollouts=24, max_turns_ahead=10, seed=42, use_beam_rollout=false))]
+pub fn evaluate_py_candidates_rollouts(
+    py: Python<'_>,
+    py_games: Vec<Bound<'_, PyAny>>,
+    viewer: usize,
+    num_rollouts: usize,
+    max_turns_ahead: u16,
+    seed: u64,
+    use_beam_rollout: bool,
+) -> PyResult<Vec<(f32, f32)>> {
+    let states: Vec<ColonistState> = py_games
+        .iter()
+        .map(|g| sync_from_py_game(g))
+        .collect::<PyResult<Vec<_>>>()?;
+
+    let out = py.allow_threads(move || {
+        states
+            .par_iter()
+            .enumerate()
+            .map(|(idx, st)| {
+                evaluate_belief_rollouts(
+                    st,
+                    viewer,
+                    num_rollouts,
+                    max_turns_ahead,
+                    seed.wrapping_add((idx as u64) * 1009),
+                    use_beam_rollout,
+                )
+            })
+            .collect()
+    });
+    Ok(out)
+}
+
+#[pymodule]
+fn catan_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_class::<RustGame>()?;
+    m.add_function(wrap_pyfunction!(benchmark_p_vs_p, m)?)?;
+    m.add_function(wrap_pyfunction!(benchmark_fast_rollouts, m)?)?;
+    m.add_function(wrap_pyfunction!(evaluate_py_candidates_rollouts, m)?)?;
+    Ok(())
+}

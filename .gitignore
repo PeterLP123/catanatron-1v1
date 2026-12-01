@@ -38,3 +38,4 @@ logs/
 *.zip
 events.out.tfevents.*
 .gstack/
+catan_rs/target/
