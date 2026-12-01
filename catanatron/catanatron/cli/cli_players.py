@@ -128,6 +128,12 @@ CLI_PLAYERS = [
         "High-speed hidden-info-safe Rust SPSA Colonist 1v1 planner (+ optional opening net). Params: PARAMS_JSON, OPENING_NET_JSON, BEAM_WIDTH, MAX_DEPTH",
         "catanatron.players.rust_planner.RustSpsaPlannerPlayer",
     ),
+    CliPlayer(
+        "RN",
+        "RustNnuePlannerPlayer",
+        "High-speed 100% Rust-native Stockfish-style NNUE + SPSA Colonist 1v1 planner. Params: MID_NNUE_JSON, OPEN_NNUE_JSON, NNUE_W, OPEN_NNUE_W, BEAM_WIDTH, MAX_DEPTH",
+        "catanatron.players.rust_planner.RustNnuePlannerPlayer",
+    ),
 ]
 
 

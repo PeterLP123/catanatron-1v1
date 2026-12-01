@@ -727,6 +727,42 @@ multi-turn lookahead and run **300,000+ games of Stockfish-style self-play SPSA*
   beating `P` V2 (`60.5%`, `p = 2.7e-5`) and Run 70 (`54.0%`, `p = 0.045`) while running
   faster than pure-Python `P` V2.
 
+Run `72` built a **100% Rust-native Stockfish-style NNUE + iterative self-play RL pipeline**
+(`catan_rs/src/nnue.rs`, CLI player **`RN` / `RustNnuePlannerPlayer`**, bundled
+`nnue_mid_v1.json` [342 KB] + `nnue_open_v1.json` [163 KB], strictly hidden-information-safe
+across all 96 features verified at `0.00e+00` adversarial diff in `tests/test_catan_rs_parity.py`):
+- **Iterative Self-Play RL Loop (`Gen-1` -> `Gen-2`, 105,000 midgame + 80,000 RCT opening games):**
+  - `Gen-1` collected 80,000 `RS vs RS` self-play games (`799,830` decorrelated midgame rows at
+    `1,001 games/sec`) + 60,000 RCT opening games (`996 games/sec`), trained a multi-task
+    (`BCE + 0.45 * Huber(vp_diff)`) `ResNnueMLP` (`96 -> 128 -> 64 -> 1` + linear skip, folded
+    standardization, `max |py - rust| <= 2.86e-6`, midgame `AUC 0.9063`, antisymmetric opening
+    `AUC 0.7551`), jumping **`+104.9 Elo`** over Run 71 `RS` (`1,293/2,000 = 64.65%`,
+    `384–91` sweeps).
+  - Exact 11-dice 2-ply expectimax with a single deterministic belief-rounded opponent hand
+    tested `-19.5 Elo` vs Gen-1 Beam (`472/1,000`) and was rejected (the end-of-turn NNUE
+    already integrates true hidden-information averages without single-hand rounding bias).
+  - `Gen-2` generated 25,000 on-policy self-play games + 20,000 RCT opening games played by
+    Gen-1 Hybrid (`~2105 Elo`), pooled to **`1,099,830` midgame rows (105k games)** and
+    **`79,995` RCT opening games** (`2.5x` weight on Gen-2), and trained `192×96` Midgame NNUE
+    + `128×64` Antisymmetric Opening NNUE.
+  - Strictly untouched Rust holdout (`n=4,000` mirrored each):
+    - **vs Run 71 `RS`:** **`2,615/4,000` (`65.38%`, `+110.4 Elo`, `+1.95` VP, `797–182` sweeps)**
+    - **vs Rust `P` V2:** **`2,951/4,000` (`73.78%`, `+179.7 Elo`, `+3.51` VP, `1,064–113` sweeps)**
+- **Authoritative Python Evaluation of CLI Player `RN` (`1.31 ms/decision` — 100% Rust opening + midgame):**
+  - **Pre-committed held-out confirmation (`dev` r101, `n=400` mirrored each, `runs/72-rust-nnue/confirm_r101_n400.json`):**
+    - **vs Python `P` V2 (`1924 Elo`):** **`298/400` (`74.50%`, CI `[70.0%, 78.5%]`, `+3.74` VP,
+      `109–11` board sweeps, `z = +8.95`, `p = 3.68e-19`, `+186.2 Elo` -> `~2,110 Elo`)**
+    - **vs Run 71 `RS`+OpenNet (`~1998 Elo`):** **`269/400` (`67.25%`, CI `[62.5%, 71.7%]`,
+      `+2.14` VP, `91–22` board sweeps, `z = +6.49`, `p = 8.53e-11`, `+125.0 Elo` -> `~2,123 Elo`)**
+  - **Locked `final` r27 (`R/W/VP/F` `n=100`, `AB:2` `n=20`, `M:200` `n=20`) + `final` r28 (`F` `n=200`):**
+    - `R / W / VP`: **`100/100` each (`100.0%`, `+12.74 / +12.64 / +12.45` VP)** — PASS (Wilson LB `96.3%`)
+    - **`F` (`final` r27 `n=100`):** **`97/100` (`97.0%`, CI `[91.5%, 99.0%]`, `+7.84` VP, seats `100%/94%`, `0.962` weighted, `4/4` strict Wilson LB gates)**
+    - **`F` (`final` r28 `n=200`):** **`194/200` (`97.0%`, CI `[93.6%, 98.6%]`, `+7.80` VP, seats `99%/95%`)**
+    - **Combined locked `final` vs `F` (`n=300`):** **`291/300` (`97.00%`, CI `[94.4%, 98.4%]`, `+7.81` VP -> `2,104 Elo`)**
+    - **`AB:2` (`n=20`):** **`20/20` (`100.0%`, `+7.40` VP, `100%/100%` seats — first clean sweep in repo history!)**
+    - **`M:200` (`n=20`):** **`20/20` (`100.0%`, `+11.70` VP, `100%/100%` seats)**
+- **Verdict:** **New all-time overall champion (`RN`, `2,104–2,123 Elo`, `+708 Elo` vs prior champ Run 55 `N:`, `+186 Elo` vs `P` V2, `+125 Elo` vs Run 71 `RS`)**, running at `1.31 ms/decision` (`4.6x` faster than Python `P` V2) with verified `0.00e+00` hidden-info invariance.
+
 ## Record a corrected result
 
 ```bash

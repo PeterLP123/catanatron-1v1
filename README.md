@@ -26,7 +26,7 @@ The upstream React UI, Flask API, database replay service, experimental package,
 
 All evaluations use the Colonist 1v1 preset (15 VP, balanced dice, friendly robber, discard limit 9) and enforce the repository's **hidden-information boundary** (zero access to opponent hand composition, hidden dev cards, hidden VPs, opponent 7-discard identities, or dev-deck order).
 
-![Elo progression across Runs 22–71](docs/assets/elo_over_experiments.png)
+![Elo progression across Runs 22–72](docs/assets/elo_over_experiments.png)
 
 | Agent | Mode | `R / W / VP` | `F` (Locked `final`) | `M:200` | `AB:2` | Elo (`F = 1500`) | Speed |
 |---|---|---:|---:|---:|---:|---:|---:|
@@ -35,9 +35,10 @@ All evaluations use the Colonist 1v1 preset (15 VP, balanced dice, friendly robb
 | **Run 68 PPO** *(pure neural champ)* | **Pure neural (`768×768`, 1M `p_league`, zero search)** | **`100/100/100%`** | **`72.0%` (`144/200`, `+3.14` VP)** | **`100%` (`20/20`)** | **`70%` (`14/20`)** | **`1664`** | **`0.22 ms`** |
 | `ColonistPlannerPlayer` (`P` V2) | Hidden-info beam + heuristic opening | `100/100/100%` | `92.0%` (`46/50`, `+5.98` VP) | `100%` (`20/20`) | `95%` (`19/20`) | `1924` | `6.06 ms` |
 | Run 70 `P` + RCT Opening Net | Python beam + antisymmetric 5-fold opening value | `100/100/100%` | `92.7%` (`278/300`, `+6.58` VP) | `100%` (`20/20`) | `95%` (`19/20`) | `1941–1954` | `6.1 ms` |
-| **Run 71 `RS` + RCT Opening Net** *(overall champ)* | **Rust `catan_rs` 300k-game SPSA beam + opening net** | **`100/100/100%`** | **`93.3%` (`280/300`, `+6.94` VP; `94.5%` r26)** | **`100%` (`20/20`)** | **`95%` (`19/20`)** | **`1958–1998`** | **`~1.5 ms`** |
+| Run 71 `RS` + RCT Opening Net | Rust `catan_rs` 300k-game SPSA beam + opening net | `100/100/100%` | `93.3%` (`280/300`, `+6.94` VP) | `100%` (`20/20`) | `95%` (`19/20`) | `1958–1998` | `1.5 ms` |
+| **Run 72 `RN` Rust NNUE** *(overall champ)* | **100% Rust Gen-2 NNUE (`192×96` mid + `128×64` open) + SPSA** | **`100/100/100%`** | **`97.0%` (`291/300`, `+7.81` VP)** | **`100%` (`20/20`)** | **`100%` (`20/20`)** | **`2104–2123`** | **`1.31 ms`** |
 
-*(Run 71 `RS` beat Python `P` V2 **`242/400` (`60.5%`, CI `[55.6%, 65.2%]`, `+1.78` VP, `+74 Elo`, `71–29` board sweeps, `p = 2.7e-5`)** and beat Run 70 **`214/400` (`53.5%`, `+0.67` VP; `324/600 = 54.0%`, `p = 0.045` combined)** on pre-committed held-out mirrored games, while running ~4× faster via the `catan_rs` Rust PyO3 engine.)*
+*(Run 72 `RN` beat Python `P` V2 **`298/400` (`74.5%`, CI `[70.0%, 78.5%]`, `+3.74` VP, `+186.2 Elo`, `109–11` board sweeps, `p = 3.7e-19`)** and beat Run 71 `RS`+OpenNet **`269/400` (`67.25%`, CI `[62.5%, 71.7%]`, `+2.14` VP, `+125.0 Elo`, `91–22` board sweeps, `p = 8.5e-11`)** on pre-committed held-out `dev` r101 mirrored games, and is the first bot to sweep `AB:2` `20/20`.)*
 
 See the 1-page [Elo progression PDF](docs/ELO_PROGRESSION.pdf), validated artifacts under [`docs/results/`](docs/results/README.md), and the full [results log](docs/RESULTS_LOG.md).
 

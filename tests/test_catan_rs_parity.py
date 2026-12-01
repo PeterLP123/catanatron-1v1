@@ -313,3 +313,59 @@ def test_rust_spsa_cli_player_completes_game_and_is_hidden_info_invariant():
 
     winner = game.play()
     assert winner in (rs_player.color, opp.color)
+
+
+def test_rust_nnue_cli_player_completes_game_and_is_hidden_info_invariant():
+    from catanatron.cli.cli_players import parse_cli_string
+    from catanatron.players.rust_planner import RustNnuePlannerPlayer
+
+    players = parse_cli_string("RN,F")
+    assert isinstance(players[0], RustNnuePlannerPlayer)
+    game = create_colonist_1v1_game(players, seed=505)
+    winner = game.play()
+    assert winner is not None
+
+    # Adversarial hidden-info scrambling must give 0.00e+00 diff in all 96 NNUE features AND RN decision!
+    p0 = RustNnuePlannerPlayer(Color.RED)
+    p1 = ValueFunctionPlayer(Color.BLUE)
+    g = create_colonist_1v1_game([p0, p1], seed=506)
+    while g.winning_color() is None:
+        if (
+            not g.state.is_initial_build_phase
+            and g.state.current_color() == Color.RED
+            and g.state.current_prompt == ActionPrompt.PLAY_TURN
+            and len(g.playable_actions) >= 4
+            and g.state.num_turns >= 14
+        ):
+            break
+        g.play_tick()
+
+    def _scramble(gg, variant: int):
+        st = gg.state
+        opp_key = player_key(st, Color.BLUE)
+        for r in RESOURCES:
+            st.player_state[f"{opp_key}_{r}_IN_HAND"] = 0
+        if variant == 0:
+            st.player_state[f"{opp_key}_BRICK_IN_HAND"] = 5
+        else:
+            st.player_state[f"{opp_key}_ORE_IN_HAND"] = 3
+            st.player_state[f"{opp_key}_WHEAT_IN_HAND"] = 2
+        for d in DEVELOPMENT_CARDS:
+            st.player_state[f"{opp_key}_{d}_IN_HAND"] = 0
+        pub_vp = st.player_state[f"{opp_key}_VICTORY_POINTS"]
+        if variant == 0:
+            st.player_state[f"{opp_key}_KNIGHT_IN_HAND"] = 2
+            st.player_state[f"{opp_key}_ACTUAL_VICTORY_POINTS"] = pub_vp
+        else:
+            st.player_state[f"{opp_key}_VICTORY_POINT_IN_HAND"] = 2
+            st.player_state[f"{opp_key}_ACTUAL_VICTORY_POINTS"] = pub_vp + 2
+            st.development_listdeck = list(reversed(st.development_listdeck))
+
+    g0, g1 = g.copy(), g.copy()
+    _scramble(g0, 0)
+    _scramble(g1, 1)
+    r0 = catan_rs.RustGame.from_python_game(g0, seed=9)
+    r1 = catan_rs.RustGame.from_python_game(g1, seed=9)
+    red_idx = g0.state.colors.index(Color.RED)
+    assert r0.extract_nnue_features(red_idx, True) == r1.extract_nnue_features(red_idx, True)
+    assert p0.decide(g0, list(g0.playable_actions)) == p0.decide(g1, list(g1.playable_actions))

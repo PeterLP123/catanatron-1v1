@@ -174,7 +174,7 @@ impl LeafParams {
 
 /// Helper: maximum single-tile production concentration for `p` (robber risk!).
 #[inline]
-fn max_single_tile_prod(state: &ColonistState, p: usize) -> f32 {
+pub(crate) fn max_single_tile_prod(state: &ColonistState, p: usize) -> f32 {
     let mut tile_p = [0.0f32; 19];
     let mut s = state.settlements[p];
     while s != 0 {
@@ -611,7 +611,7 @@ fn port_value(ports: u8, prod: &[f32; 5]) -> f32 {
 }
 
 #[inline]
-fn node_quality(state: &ColonistState, nid: usize, existing_prod: &[f32; 5], ports: u8) -> f32 {
+pub(crate) fn node_quality(state: &ColonistState, nid: usize, existing_prod: &[f32; 5], ports: u8) -> f32 {
     let tc = NODE_TILE_COUNT[nid] as usize;
     let mut q = 0.0f32;
     for i in 0..tc {
@@ -696,7 +696,7 @@ fn expansion_score(state: &ColonistState, p: usize, prod: &[f32; 5], ports: u8) 
 }
 
 #[inline]
-fn own_hand_readiness(state: &ColonistState, p: usize, ports: u8) -> f32 {
+pub(crate) fn own_hand_readiness(state: &ColonistState, p: usize, ports: u8) -> f32 {
     if state.is_initial_build {
         return 0.0;
     }
@@ -809,7 +809,7 @@ fn setup_synergy(state: &ColonistState, p: usize) -> f32 {
     syn
 }
 
-fn static_setup_score(state: &ColonistState, p: usize, nid: usize) -> f32 {
+pub(crate) fn static_setup_score(state: &ColonistState, p: usize, nid: usize) -> f32 {
     let prod = state.effective_production(p, true);
     let ports = state.player_ports_mask(p);
     let is_second = state.settlements[p].count_ones() == 1;
@@ -846,7 +846,7 @@ fn static_setup_score(state: &ColonistState, p: usize, nid: usize) -> f32 {
     score
 }
 
-fn best_initial_road_state(after_sett: &ColonistState, p: usize) -> ColonistState {
+pub(crate) fn best_initial_road_state(after_sett: &ColonistState, p: usize) -> ColonistState {
     let mut actions = Vec::with_capacity(4);
     generate_actions(after_sett, &mut actions);
     if actions.is_empty() {
@@ -976,7 +976,7 @@ fn opening_minimax(state: &ColonistState, root_p: usize, mut alpha: f32, mut bet
 }
 
 /// Optimal global multi-card 7-discard.
-fn best_discard_action(state: &ColonistState, p: usize, actions: &[Action]) -> Action {
+pub(crate) fn best_discard_action(state: &ColonistState, p: usize, actions: &[Action]) -> Action {
     let k = state.discard_counts[p];
     if k <= 1 {
         let mut best_a = actions[0];
@@ -1178,7 +1178,7 @@ fn eval_buy_dev_ev(state: &ColonistState, p: usize, cached_p7: Option<f32>) -> f
 }
 
 #[inline]
-fn is_deterministic_beam_action(a: Action) -> bool {
+pub(crate) fn is_deterministic_beam_action(a: Action) -> bool {
     matches!(
         a,
         Action::BuildSettlement(_)
@@ -1203,7 +1203,7 @@ pub struct CandidatePlan {
 
 /// Fast 64-bit same-turn transposition key (deduplicates identical board/hand states in beam).
 #[inline]
-fn turn_transposition_key(st: &ColonistState, p: usize) -> u64 {
+pub(crate) fn turn_transposition_key(st: &ColonistState, p: usize) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     let mix = |h: &mut u64, v: u64| {
         *h ^= v;
