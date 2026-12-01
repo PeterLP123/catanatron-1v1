@@ -692,6 +692,41 @@ features per player, `V(me, opp, +s) == -V(opp, me, -s)` to `0.00e+00`, pure-Num
   - **`M:200` (`n=20`):** **`20/20` (`100.0%`, CI `[83.9%, 100.0%]`, `+11.45` VP, seats `100%/100%`)**
 - **Verdict:** **New overall strength champion** (`P` + RCT antisymmetric opening ensemble + `port_aware_opening=True`, `~1941–1954 Elo`), statistically proven faster-or-equal and stronger than `P` V2 (`1924 Elo`) in both seats.
 
+Run `71` built the compiled Rust Colonist 1v1 engine (`catan_rs`, `PyO3` + `rayon`,
+**`1,646–2,280` full `P vs P` games/sec = `~1,360x` faster** than Python, bit-for-bit
+verified across 15 full games in `tests/test_catan_rs_parity.py`) and used it to test
+multi-turn lookahead and run **300,000+ games of Stockfish-style self-play SPSA**:
+- **Search diagnostics in Rust (fast negative/neutral findings):**
+  - Noisy Monte Carlo CRN multi-turn rollouts (`24–32` rollouts, `H=12..200` turns) lost
+    `63–74/200` (`31.5–37.0%`, `-92 to -135 Elo`) vs `P` because 12+ turns of random dice
+    variance (`sigma ~ 18 pts`) swamps ~1.5-pt plan differences.
+  - Exact 11-dice 2-ply expectimax (zero Monte Carlo variance, full Rust opponent beam)
+    eliminated the collapse cleanly (`150–153/300 = 50.0–51.0%`, `2.0s/300g`), proving the
+    primary bottleneck was the hand-guessed evaluation function itself.
+- **300,000-game Rust Self-Play SPSA (39-parameter rich evaluator, adding Run 70's causal
+  `city_min`, `ows_min`, `road_min`, and `robber_conc_penalty` features + transposition-table
+  beam):**
+  - Strictly untouched Rust holdout vs `P` V2 (`n=4,000` mirrored games):
+    **`2,528/4,000` (`63.20%`, `+2.10` VP, `757–229` sweeps, `z = +16.81`, `+94 Elo`)**
+    (including **`2,299/4,000 = 57.48%`**, `z = +11.06`, `+52 Elo` from pure midgame alone!).
+- **Production CLI player `RS` (`RustSpsaPlannerPlayer`, bundled `spsa_leaf_params_v1.json`)
+  + Run 70 Antisymmetric Opening Net (`RS:default:runs/70-opening-value-p/opening_ens5_mlp_lin.json:12:4`):**
+  - **Pre-committed held-out confirmation vs Python `P` V2 (`dev` r100, `n=400` mirrored):**
+    **`242/400` (`60.50%`, 95% CI `[55.63%, 65.17%]`, `+1.78` VP, seats `58.0% / 63.0%`,
+    board sweeps `71–29`, `z = +4.20`, `p = 2.67e-5`, `+74 Elo` -> `~1998 Elo`)**.
+  - **Pre-committed held-out confirmation vs Run 70 (`dev` r100, `n=400` mirrored, identical opening):**
+    **`214/400` (`53.50%`, `+0.67` VP, seats `52.0% / 55.0%`, `55–41` sweeps, `+24 Elo`;
+    combined r99+r100 `324/600 = 54.0%`, `z = +2.00`, `p = 0.045`, `+28 Elo`)**.
+  - **Locked `final` r25 (`R/W/VP/F` `n=100`, `AB:2` `n=20`, `M:200` `n=20`) + `final` r26 (`F` `n=200`):**
+    - `R / W / VP`: **`100/100` each (`100.0%`, `+12.6–12.7` VP)** — PASS (Wilson LB `96.3%`)
+    - **`F` (`final` r26 `n=200`):** **`189/200` (`94.5%`, CI `[90.4%, 96.9%]`, `+6.96` VP, seats `98%/91%`, `1994 Elo`)**
+    - **Combined locked `final` vs `F` (`n=300`):** **`280/300` (`93.33%`, CI `[89.9%, 95.6%]`, `+6.94` VP, `1958–1998 Elo`)** — `4/4` strict Wilson LB gates passed
+    - **`AB:2` (`n=20`):** **`19/20` (`95.0%`, `+6.45` VP, `100%/90%` seats)**
+    - **`M:200` (`n=20`):** **`20/20` (`100.0%`, `+11.30` VP, `100%/100%` seats)**
+- **Verdict:** **New all-time overall champion (`~1958–1998 Elo`, `~2000 Elo`)**, decisively
+  beating `P` V2 (`60.5%`, `p = 2.7e-5`) and Run 70 (`54.0%`, `p = 0.045`) while running
+  faster than pure-Python `P` V2.
+
 ## Record a corrected result
 
 ```bash

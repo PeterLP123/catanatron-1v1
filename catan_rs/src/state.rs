@@ -658,6 +658,59 @@ impl ColonistState {
         sim
     }
 
+    /// Deterministic, zero-variance, strictly hidden-info-safe opponent state for Exact Expectimax.
+    /// Uses largest-remainder integer rounding of `belief.expected[opp]` and wipes all hidden
+    /// opponent dev identities & hidden VPs (never reads opponent private state!).
+    pub fn determinize_expected_for_viewer(&self, viewer: usize) -> Self {
+        let mut sim = *self;
+        let opp = 1 - viewer;
+
+        // 1. Deterministic largest-remainder integer allocation of public opponent hand count.
+        let opp_total = sim.hand_total(opp);
+        let mut opp_hand = [0u8; 5];
+        if opp_total > 0 {
+            let mut weights = sim.belief.expected[opp];
+            let sum_w: f32 = weights.iter().sum();
+            if sum_w <= 1e-6 {
+                let u = (opp_total as f32) * 0.2;
+                weights = [u; 5];
+            } else {
+                let scale = (opp_total as f32) / sum_w;
+                for r in 0..5 {
+                    weights[r] *= scale;
+                }
+            }
+            let mut rem = opp_total as i32;
+            let mut fracs = [(0.0f32, 0usize); 5];
+            for r in 0..5 {
+                let fl = (weights[r].floor() as i32).max(0).min(rem);
+                opp_hand[r] = fl as u8;
+                rem -= fl;
+                fracs[r] = (weights[r] - (fl as f32), r);
+            }
+            fracs.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap().then_with(|| a.1.cmp(&b.1)));
+            for &(_, r) in fracs.iter().take(rem.max(0) as usize) {
+                opp_hand[r] += 1;
+            }
+        }
+        sim.hands[opp] = opp_hand;
+
+        // 2. Wipe opponent hidden dev identities & hidden VPs while keeping public counts.
+        let opp_devs = sim.dev_in_hand_total(opp);
+        sim.devs_in_hand[opp] = [0; 5];
+        sim.devs_in_hand[opp][DEV_KNIGHT] = opp_devs;
+        sim.devs_owned_at_start[opp] = [false; 4];
+        // Do not assume opponent plays an unconfirmed hidden knight during 1-turn expectimax.
+        sim.actual_vp[opp] = sim.visible_vp[opp];
+
+        // 3. Canonicalize bank & unseen dev deck.
+        for r in 0..5 {
+            let in_hands = sim.hands[0][r].saturating_add(sim.hands[1][r]);
+            sim.bank[r] = 19u8.saturating_sub(in_hands);
+        }
+        sim
+    }
+
     /// Precompute effective production per resource `[WOOD..ORE]` for `p` (`consider_robber`).
     #[inline]
     pub fn effective_production(&self, p: usize, consider_robber: bool) -> [f32; 5] {
@@ -669,13 +722,12 @@ impl ColonistState {
             let tc = NODE_TILE_COUNT[nid] as usize;
             for i in 0..tc {
                 let tid = NODE_TILES[nid][i] as usize;
+                if consider_robber && tid as u8 == self.robber_tile {
+                    continue;
+                }
                 let res = self.tile_resource[tid];
                 if res < 5 {
-                    let mut prob = crate::topology::number_probability(self.tile_number[tid]);
-                    if consider_robber && tid as u8 == self.robber_tile {
-                        prob *= 0.25;
-                    }
-                    prod[res as usize] += prob;
+                    prod[res as usize] += crate::topology::number_probability(self.tile_number[tid]);
                 }
             }
         }
@@ -686,13 +738,13 @@ impl ColonistState {
             let tc = NODE_TILE_COUNT[nid] as usize;
             for i in 0..tc {
                 let tid = NODE_TILES[nid][i] as usize;
+                if consider_robber && tid as u8 == self.robber_tile {
+                    continue;
+                }
                 let res = self.tile_resource[tid];
                 if res < 5 {
-                    let mut prob = 2.0 * crate::topology::number_probability(self.tile_number[tid]);
-                    if consider_robber && tid as u8 == self.robber_tile {
-                        prob *= 0.25;
-                    }
-                    prod[res as usize] += prob;
+                    prod[res as usize] +=
+                        2.0 * crate::topology::number_probability(self.tile_number[tid]);
                 }
             }
         }

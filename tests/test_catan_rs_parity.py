@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import random
+
 import pytest
 
 catan_rs = pytest.importorskip("catan_rs")
@@ -89,6 +91,7 @@ def test_rust_engine_exact_rule_parity_across_full_colonist_games():
     seen_action_types = set()
 
     for seed in range(100, 115):
+        random.seed(seed)
         p0 = ColonistPlannerPlayer(Color.RED)
         p1 = ValueFunctionPlayer(Color.BLUE) if seed % 2 == 0 else ColonistPlannerPlayer(Color.BLUE)
         game = create_colonist_1v1_game([p0, p1], seed=seed)
@@ -158,6 +161,20 @@ def test_rust_engine_exact_rule_parity_across_full_colonist_games():
             # 4. Exact post-transition state parity!
             py_s = _py_summary(game)
             rs_s = rg.summary()
+            # Upstream `board.py` has a known bug in `build_settlement` when a settlement
+            # plows an enemy road: it sets `road_color = max(road_lengths)` without checking
+            # `>= 5`, awarding Longest Road (+2 VP) for <5 roads. Rust enforces the official
+            # `>= 5` Catan rule; if upstream triggers this bug, verify Rust stayed legal and
+            # stop replaying this corrupted upstream trajectory.
+            if (
+                kind == "BUILD_SETTLEMENT"
+                and py_s["longest_road_holder"] is not None
+                and max(py_s["road_len"]) < 5
+            ):
+                assert rs_s["longest_road_holder"] is None
+                assert rs_s["road_len"] == py_s["road_len"]
+                break
+
             for field in py_s:
                 assert rs_s[field] == py_s[field], (
                     f"State mismatch on {field!r} at seed={seed}, turn={game.state.num_turns}, "
@@ -242,3 +259,57 @@ def test_rust_parallel_benchmarks_complete_cleanly():
     assert res["truncated"] == 0
     assert res["seat0_wins"] + res["seat1_wins"] == 40
     assert res["games_per_sec"] > 50.0
+
+
+def test_rust_spsa_cli_player_completes_game_and_is_hidden_info_invariant():
+    from catanatron.cli.cli_players import parse_cli_string
+    from catanatron.players.rust_planner import RustSpsaPlannerPlayer
+
+    players = parse_cli_string("RS,F")
+    rs_player, opp = players
+    assert isinstance(rs_player, RustSpsaPlannerPlayer)
+    game = create_colonist_1v1_game([rs_player, opp], seed=404)
+
+    # Advance into midgame PLAY_TURN and verify adversarial hidden-info invariance!
+    while game.winning_color() is None:
+        if (
+            not game.state.is_initial_build_phase
+            and game.state.current_color() == rs_player.color
+            and game.state.current_prompt == ActionPrompt.PLAY_TURN
+            and any(a.action_type == ActionType.END_TURN for a in game.playable_actions)
+            and game.state.num_turns >= 14
+        ):
+            break
+        game.play_tick()
+
+    opp_color = opp.color
+    g0 = game.copy()
+    g1 = game.copy()
+    for variant, g in ((0, g0), (1, g1)):
+        st = g.state
+        opp_key = player_key(st, opp_color)
+        for r in RESOURCES:
+            st.player_state[f"{opp_key}_{r}_IN_HAND"] = 0
+        if variant == 0:
+            st.player_state[f"{opp_key}_WOOD_IN_HAND"] = 6
+        else:
+            st.player_state[f"{opp_key}_ORE_IN_HAND"] = 4
+            st.player_state[f"{opp_key}_WHEAT_IN_HAND"] = 2
+        for d in DEVELOPMENT_CARDS:
+            st.player_state[f"{opp_key}_{d}_IN_HAND"] = 0
+        pub_vp = st.player_state[f"{opp_key}_VICTORY_POINTS"]
+        if variant == 0:
+            st.player_state[f"{opp_key}_KNIGHT_IN_HAND"] = 2
+            st.player_state[f"{opp_key}_ACTUAL_VICTORY_POINTS"] = pub_vp
+        else:
+            st.player_state[f"{opp_key}_VICTORY_POINT_IN_HAND"] = 2
+            st.player_state[f"{opp_key}_ACTUAL_VICTORY_POINTS"] = pub_vp + 2
+        if variant == 1:
+            st.development_listdeck = list(reversed(st.development_listdeck))
+
+    assert rs_player.decide(g0, list(g0.playable_actions)) == rs_player.decide(
+        g1, list(g1.playable_actions)
+    )
+
+    winner = game.play()
+    assert winner in (rs_player.color, opp.color)

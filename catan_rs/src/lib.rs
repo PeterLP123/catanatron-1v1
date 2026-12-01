@@ -16,8 +16,10 @@ use rayon::prelude::*;
 use crate::actions::{apply_action, apply_action_with_outcome, generate_actions, ForcedOutcome};
 use crate::dice::FastRng;
 use crate::planner::{
-    choose_fast_rollout_action, choose_planner_action, evaluate_belief_rollouts, leaf_value,
-    play_planner_game,
+    choose_fast_rollout_action, choose_planner_action, choose_planner_action_params,
+    choose_rollout_action, evaluate_belief_rollouts, leaf_value, play_expectimax_vs_p_pair,
+    play_params_vs_params_pair, play_planner_game, play_rollout_vs_p_pair, play_split_params_pair,
+    LeafParams, RolloutConfig,
 };
 use crate::state::{
     Action, ColonistState, Prompt, DESERT, DEV_KNIGHT, DEV_MONOPOLY, DEV_ROAD_BUILDING, DEV_VP,
@@ -479,6 +481,69 @@ impl RustGame {
         action_to_py(py, a)
     }
 
+    #[pyo3(signature = (
+        beam_width=10,
+        max_depth=4,
+        top_k_midgame=4,
+        close_margin=6.0,
+        num_rollouts=24,
+        max_turns_ahead=12,
+        prior_weight=0.25,
+        use_beam_in_rollout=false,
+        rollout_openings=false,
+        opening_rollouts=24,
+        rollout_robber=false,
+        decision_seed=42
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn choose_rollout_move<'py>(
+        &self,
+        py: Python<'py>,
+        beam_width: usize,
+        max_depth: usize,
+        top_k_midgame: usize,
+        close_margin: f32,
+        num_rollouts: usize,
+        max_turns_ahead: u16,
+        prior_weight: f32,
+        use_beam_in_rollout: bool,
+        rollout_openings: bool,
+        opening_rollouts: usize,
+        rollout_robber: bool,
+        decision_seed: u64,
+    ) -> PyResult<Bound<'py, PyTuple>> {
+        let cfg = RolloutConfig {
+            beam_width,
+            max_depth,
+            top_k_midgame,
+            close_margin,
+            num_rollouts,
+            max_turns_ahead,
+            prior_weight,
+            use_beam_in_rollout,
+            rollout_openings,
+            opening_rollouts,
+            rollout_robber,
+        };
+        let st = self.state;
+        let a = py.allow_threads(move || choose_rollout_action(&st, cfg, decision_seed));
+        action_to_py(py, a)
+    }
+
+    #[pyo3(signature = (params, beam_width=10, max_depth=4))]
+    pub fn choose_planner_move_params<'py>(
+        &self,
+        py: Python<'py>,
+        params: Vec<f32>,
+        beam_width: usize,
+        max_depth: usize,
+    ) -> PyResult<Bound<'py, PyTuple>> {
+        let lp = LeafParams::from_slice(&params)
+            .ok_or_else(|| PyValueError::new_err("Expected 39 LeafParams floats"))?;
+        let a = choose_planner_action_params(&self.state, beam_width, max_depth, &lp);
+        action_to_py(py, a)
+    }
+
     #[pyo3(signature = (viewer, is_end_of_turn=true))]
     pub fn leaf_value(&self, viewer: usize, is_end_of_turn: bool) -> f32 {
         leaf_value(&self.state, viewer, is_end_of_turn, None)
@@ -674,11 +739,314 @@ pub fn evaluate_py_candidates_rollouts(
     Ok(out)
 }
 
+/// Parallel `rayon` mirrored head-to-head benchmark of Stage-1 CRN Rollout Planner vs Rust `P`!
+#[pyfunction]
+#[pyo3(signature = (
+    num_pairs=100,
+    seed=42,
+    top_k_midgame=4,
+    close_margin=6.0,
+    num_rollouts=24,
+    max_turns_ahead=12,
+    prior_weight=0.25,
+    use_beam_in_rollout=false,
+    rollout_openings=false,
+    opening_rollouts=24,
+    rollout_robber=false
+))]
+#[allow(clippy::too_many_arguments)]
+pub fn benchmark_rollout_vs_p<'py>(
+    py: Python<'py>,
+    num_pairs: usize,
+    seed: u64,
+    top_k_midgame: usize,
+    close_margin: f32,
+    num_rollouts: usize,
+    max_turns_ahead: u16,
+    prior_weight: f32,
+    use_beam_in_rollout: bool,
+    rollout_openings: bool,
+    opening_rollouts: usize,
+    rollout_robber: bool,
+) -> PyResult<Bound<'py, PyDict>> {
+    let cfg = RolloutConfig {
+        beam_width: 10,
+        max_depth: 4,
+        top_k_midgame,
+        close_margin,
+        num_rollouts,
+        max_turns_ahead,
+        prior_weight,
+        use_beam_in_rollout,
+        rollout_openings,
+        opening_rollouts,
+        rollout_robber,
+    };
+
+    let (w0, w1, pw, ps, pl, vp_sum, elapsed) = py.allow_threads(move || {
+        let t0 = Instant::now();
+        let res: Vec<(u8, u8, i32, i32)> = (0..num_pairs)
+            .into_par_iter()
+            .map(|i| play_rollout_vs_p_pair(seed + (i as u64) * 97, cfg))
+            .collect();
+        let dt = t0.elapsed().as_secs_f64();
+        let mut w0 = 0usize;
+        let mut w1 = 0usize;
+        let mut pw = 0usize;
+        let mut ps = 0usize;
+        let mut pl = 0usize;
+        let mut vp = 0i64;
+        for (a, b, v0, v1) in res {
+            w0 += a as usize;
+            w1 += b as usize;
+            match a + b {
+                2 => pw += 1,
+                1 => ps += 1,
+                _ => pl += 1,
+            }
+            vp += (v0 + v1) as i64;
+        }
+        (w0, w1, pw, ps, pl, vp, dt)
+    });
+
+    let games = 2 * num_pairs;
+    let wins = w0 + w1;
+    let d = PyDict::new(py);
+    d.set_item("games", games)?;
+    d.set_item("wins", wins)?;
+    d.set_item("win_rate", (wins as f64) / (games.max(1) as f64))?;
+    d.set_item("seat0_rate", (w0 as f64) / (num_pairs.max(1) as f64))?;
+    d.set_item("seat1_rate", (w1 as f64) / (num_pairs.max(1) as f64))?;
+    d.set_item("vp_diff", (vp_sum as f64) / (games.max(1) as f64))?;
+    d.set_item("pairs_w", pw)?;
+    d.set_item("pairs_s", ps)?;
+    d.set_item("pairs_l", pl)?;
+    d.set_item("elapsed_sec", elapsed)?;
+    Ok(d)
+}
+
+/// Parallel `rayon` mirrored benchmark of Exact 11-Dice 2-Ply Expectimax vs Rust `P`.
+#[pyfunction]
+#[pyo3(signature = (
+    num_pairs=150,
+    seed=2001,
+    top_k=5,
+    close_margin=6.0,
+    opp_beam=5,
+    opp_depth=2,
+    blend_expectimax=0.5
+))]
+pub fn benchmark_expectimax_vs_p<'py>(
+    py: Python<'py>,
+    num_pairs: usize,
+    seed: u64,
+    top_k: usize,
+    close_margin: f32,
+    opp_beam: usize,
+    opp_depth: usize,
+    blend_expectimax: f32,
+) -> PyResult<Bound<'py, PyDict>> {
+    let (w0, w1, pw, ps, pl, vp_sum, elapsed) = py.allow_threads(move || {
+        let t0 = Instant::now();
+        let res: Vec<(u8, u8, i32, i32)> = (0..num_pairs)
+            .into_par_iter()
+            .map(|i| {
+                play_expectimax_vs_p_pair(
+                    seed + (i as u64) * 97,
+                    top_k,
+                    close_margin,
+                    opp_beam,
+                    opp_depth,
+                    blend_expectimax,
+                )
+            })
+            .collect();
+        let dt = t0.elapsed().as_secs_f64();
+        let mut w0 = 0usize;
+        let mut w1 = 0usize;
+        let mut pw = 0usize;
+        let mut ps = 0usize;
+        let mut pl = 0usize;
+        let mut vp = 0i64;
+        for (a, b, v0, v1) in res {
+            w0 += a as usize;
+            w1 += b as usize;
+            match a + b {
+                2 => pw += 1,
+                1 => ps += 1,
+                _ => pl += 1,
+            }
+            vp += (v0 + v1) as i64;
+        }
+        (w0, w1, pw, ps, pl, vp, dt)
+    });
+
+    let games = 2 * num_pairs;
+    let wins = w0 + w1;
+    let d = PyDict::new(py);
+    d.set_item("games", games)?;
+    d.set_item("wins", wins)?;
+    d.set_item("win_rate", (wins as f64) / (games.max(1) as f64))?;
+    d.set_item("seat0_rate", (w0 as f64) / (num_pairs.max(1) as f64))?;
+    d.set_item("seat1_rate", (w1 as f64) / (num_pairs.max(1) as f64))?;
+    d.set_item("vp_diff", (vp_sum as f64) / (games.max(1) as f64))?;
+    d.set_item("pairs_w", pw)?;
+    d.set_item("pairs_s", ps)?;
+    d.set_item("pairs_l", pl)?;
+    d.set_item("elapsed_sec", elapsed)?;
+    Ok(d)
+}
+
+#[pyfunction]
+pub fn default_leaf_params() -> Vec<f32> {
+    LeafParams::default().to_vec()
+}
+
+/// Parallel `rayon` mirrored head-to-head evaluation of `cand_params` vs `opp_params`!
+#[pyfunction]
+#[pyo3(signature = (cand_params, opp_params, num_pairs=400, seed=5001, beam_width=10, max_depth=4))]
+pub fn eval_params_vs_params<'py>(
+    py: Python<'py>,
+    cand_params: Vec<f32>,
+    opp_params: Vec<f32>,
+    num_pairs: usize,
+    seed: u64,
+    beam_width: usize,
+    max_depth: usize,
+) -> PyResult<Bound<'py, PyDict>> {
+    let cp = LeafParams::from_slice(&cand_params)
+        .ok_or_else(|| PyValueError::new_err("Expected 39 cand_params floats"))?;
+    let op = LeafParams::from_slice(&opp_params)
+        .ok_or_else(|| PyValueError::new_err("Expected 39 opp_params floats"))?;
+
+    let (w0, w1, pw, ps, pl, vp_sum, elapsed) = py.allow_threads(move || {
+        let t0 = Instant::now();
+        let res: Vec<(u8, u8, i32, i32)> = (0..num_pairs)
+            .into_par_iter()
+            .map(|i| play_params_vs_params_pair(seed + (i as u64) * 97, &cp, &op, beam_width, max_depth))
+            .collect();
+        let dt = t0.elapsed().as_secs_f64();
+        let mut w0 = 0usize;
+        let mut w1 = 0usize;
+        let mut pw = 0usize;
+        let mut ps = 0usize;
+        let mut pl = 0usize;
+        let mut vp = 0i64;
+        for (a, b, v0, v1) in res {
+            w0 += a as usize;
+            w1 += b as usize;
+            match a + b {
+                2 => pw += 1,
+                1 => ps += 1,
+                _ => pl += 1,
+            }
+            vp += (v0 + v1) as i64;
+        }
+        (w0, w1, pw, ps, pl, vp, dt)
+    });
+
+    let games = 2 * num_pairs;
+    let wins = w0 + w1;
+    let d = PyDict::new(py);
+    d.set_item("games", games)?;
+    d.set_item("wins", wins)?;
+    d.set_item("win_rate", (wins as f64) / (games.max(1) as f64))?;
+    d.set_item("seat0_rate", (w0 as f64) / (num_pairs.max(1) as f64))?;
+    d.set_item("seat1_rate", (w1 as f64) / (num_pairs.max(1) as f64))?;
+    d.set_item("vp_diff", (vp_sum as f64) / (games.max(1) as f64))?;
+    d.set_item("pairs_w", pw)?;
+    d.set_item("pairs_s", ps)?;
+    d.set_item("pairs_l", pl)?;
+    d.set_item("elapsed_sec", elapsed)?;
+    Ok(d)
+}
+
+/// Parallel `rayon` mirrored head-to-head evaluation with SEPARATE opening and midgame params!
+#[pyfunction]
+#[pyo3(signature = (cand_open, cand_mid, opp_open, opp_mid, num_pairs=400, seed=5001, beam_width=10, max_depth=4))]
+#[allow(clippy::too_many_arguments)]
+pub fn eval_split_params<'py>(
+    py: Python<'py>,
+    cand_open: Vec<f32>,
+    cand_mid: Vec<f32>,
+    opp_open: Vec<f32>,
+    opp_mid: Vec<f32>,
+    num_pairs: usize,
+    seed: u64,
+    beam_width: usize,
+    max_depth: usize,
+) -> PyResult<Bound<'py, PyDict>> {
+    let co = LeafParams::from_slice(&cand_open)
+        .ok_or_else(|| PyValueError::new_err("Expected 39 cand_open floats"))?;
+    let cm = LeafParams::from_slice(&cand_mid)
+        .ok_or_else(|| PyValueError::new_err("Expected 39 cand_mid floats"))?;
+    let oo = LeafParams::from_slice(&opp_open)
+        .ok_or_else(|| PyValueError::new_err("Expected 39 opp_open floats"))?;
+    let om = LeafParams::from_slice(&opp_mid)
+        .ok_or_else(|| PyValueError::new_err("Expected 39 opp_mid floats"))?;
+
+    let (w0, w1, pw, ps, pl, vp_sum, elapsed) = py.allow_threads(move || {
+        let t0 = Instant::now();
+        let res: Vec<(u8, u8, i32, i32)> = (0..num_pairs)
+            .into_par_iter()
+            .map(|i| {
+                play_split_params_pair(
+                    seed + (i as u64) * 97,
+                    &co,
+                    &cm,
+                    &oo,
+                    &om,
+                    beam_width,
+                    max_depth,
+                )
+            })
+            .collect();
+        let dt = t0.elapsed().as_secs_f64();
+        let mut w0 = 0usize;
+        let mut w1 = 0usize;
+        let mut pw = 0usize;
+        let mut ps = 0usize;
+        let mut pl = 0usize;
+        let mut vp = 0i64;
+        for (a, b, v0, v1) in res {
+            w0 += a as usize;
+            w1 += b as usize;
+            match a + b {
+                2 => pw += 1,
+                1 => ps += 1,
+                _ => pl += 1,
+            }
+            vp += (v0 + v1) as i64;
+        }
+        (w0, w1, pw, ps, pl, vp, dt)
+    });
+
+    let games = 2 * num_pairs;
+    let wins = w0 + w1;
+    let d = PyDict::new(py);
+    d.set_item("games", games)?;
+    d.set_item("wins", wins)?;
+    d.set_item("win_rate", (wins as f64) / (games.max(1) as f64))?;
+    d.set_item("seat0_rate", (w0 as f64) / (num_pairs.max(1) as f64))?;
+    d.set_item("seat1_rate", (w1 as f64) / (num_pairs.max(1) as f64))?;
+    d.set_item("vp_diff", (vp_sum as f64) / (games.max(1) as f64))?;
+    d.set_item("pairs_w", pw)?;
+    d.set_item("pairs_s", ps)?;
+    d.set_item("pairs_l", pl)?;
+    d.set_item("elapsed_sec", elapsed)?;
+    Ok(d)
+}
+
 #[pymodule]
 fn catan_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<RustGame>()?;
     m.add_function(wrap_pyfunction!(benchmark_p_vs_p, m)?)?;
     m.add_function(wrap_pyfunction!(benchmark_fast_rollouts, m)?)?;
     m.add_function(wrap_pyfunction!(evaluate_py_candidates_rollouts, m)?)?;
+    m.add_function(wrap_pyfunction!(benchmark_rollout_vs_p, m)?)?;
+    m.add_function(wrap_pyfunction!(benchmark_expectimax_vs_p, m)?)?;
+    m.add_function(wrap_pyfunction!(default_leaf_params, m)?)?;
+    m.add_function(wrap_pyfunction!(eval_params_vs_params, m)?)?;
+    m.add_function(wrap_pyfunction!(eval_split_params, m)?)?;
     Ok(())
 }

@@ -122,6 +122,12 @@ CLI_PLAYERS = [
         "Hidden-info-safe Colonist 1v1 deterministic same-turn beam planner. Params: BEAM_WIDTH, MAX_DEPTH",
         "catanatron.players.colonist_planner.ColonistPlannerPlayer",
     ),
+    CliPlayer(
+        "RS",
+        "RustSpsaPlannerPlayer",
+        "High-speed hidden-info-safe Rust SPSA Colonist 1v1 planner (+ optional opening net). Params: PARAMS_JSON, OPENING_NET_JSON, BEAM_WIDTH, MAX_DEPTH",
+        "catanatron.players.rust_planner.RustSpsaPlannerPlayer",
+    ),
 ]
 
 
