@@ -22,15 +22,13 @@ if TYPE_CHECKING:
     from catanatron.models.enums import Action
 
 DEFAULT_SPSA_PARAMS_PATH = Path(__file__).with_name("spsa_leaf_params_v1.json")
-DEFAULT_MID_NNUE_PATH = Path(__file__).with_name("nnue_mid_v1.json")
-DEFAULT_OPEN_NNUE_PATH = Path(__file__).with_name("nnue_open_v1.json")
+DEFAULT_MID_NNUE_PATH = Path(__file__).with_name("nnue_mid_v2_ens5.json")
+DEFAULT_OPEN_NNUE_PATH = Path(__file__).with_name("nnue_open_v2_ens5.json")
 
 
-@functools.lru_cache(maxsize=8)
-def _load_rust_nnue(path: str):
+def _build_rust_nnue(cfg: dict):
     import catan_rs
 
-    cfg = json.loads(Path(path).expanduser().resolve().read_text(encoding="utf-8"))
     return catan_rs.RustNnue(
         int(cfg["h1"]),
         int(cfg["h2"]),
@@ -42,6 +40,16 @@ def _load_rust_nnue(path: str):
         float(cfg["b3"]),
         [float(x) for x in cfg["w_skip"]] if cfg.get("w_skip") else None,
     )
+
+
+@functools.lru_cache(maxsize=8)
+def _load_rust_nnue(path: str):
+    import catan_rs
+
+    payload = json.loads(Path(path).expanduser().resolve().read_text(encoding="utf-8"))
+    if isinstance(payload, dict) and "models" in payload:
+        return catan_rs.RustNnueEnsemble([_build_rust_nnue(m) for m in payload["models"]])
+    return _build_rust_nnue(payload)
 
 
 def _match_playable_action(playable_actions: list["Action"], kind: str, val, c2i: dict) -> "Action":
@@ -134,11 +142,11 @@ class RustSpsaPlannerPlayer(Player):
 
 
 class RustNnuePlannerPlayer(Player):
-    """CLI code `RN`: 100% Rust-native Stockfish-style NNUE + SPSA hybrid beam planner.
+    """CLI code `RN`: 100% Rust-native Stockfish-style NNUE Ensemble + SPSA hybrid beam planner.
 
-    Uses Gen-2 self-play Midgame NNUE (`96->192->96->1` + linear skip) and Antisymmetric
-    Opening NNUE (`96->128->64->1` + linear skip) blended with the SPSA prior inside
-    `catan_rs`. Strictly hidden-information safe.
+    Defaults to Run 73 Gen-3 132-feature 5-model Midgame NNUE Ensemble and 5-model
+    Antisymmetric Opening NNUE Ensemble blended with the SPSA prior inside `catan_rs`.
+    Strictly hidden-information safe.
     """
 
     def __init__(
@@ -146,13 +154,13 @@ class RustNnuePlannerPlayer(Player):
         color: Color,
         mid_nnue_path: str | None = None,
         open_nnue_path: str | None = None,
-        nnue_weight: float = 12.0,
-        open_nnue_weight: float = 15.0,
+        nnue_weight: float = 18.0,
+        open_nnue_weight: float = 20.0,
         beam_width: int = 12,
         max_depth: int = 4,
         params_path: str | None = None,
         spsa_weight: float = 1.0,
-        open_spsa_weight: float = 1.0,
+        open_spsa_weight: float = 0.5,
     ) -> None:
         super().__init__(color)
         try:

@@ -617,8 +617,8 @@ impl RustGame {
         Ok(extract_features(&self.state, player_idx, is_end_of_turn, None).to_vec())
     }
 
-    /// Choose action using HybridEval (SPSA params + optional midgame NNUE + optional opening NNUE
-    /// + optional 2-ply 11-dice expectimax).
+    /// Choose action using HybridEval (SPSA params + optional midgame/opening NNUE or ensemble
+    /// + optional NNUE discard, public-belief robber, and 2-ply expectimax).
     #[pyo3(signature = (
         params,
         open_params=None,
@@ -633,6 +633,8 @@ impl RustGame {
         exp_topk=0,
         exp_margin=4.0,
         exp_blend=0.5,
+        use_nnue_discard=false,
+        use_belief_robber=false,
     ))]
     #[allow(clippy::too_many_arguments)]
     pub fn choose_hybrid_move<'py>(
@@ -640,8 +642,8 @@ impl RustGame {
         py: Python<'py>,
         params: Vec<f32>,
         open_params: Option<Vec<f32>>,
-        mid_nnue: Option<PyRef<'_, RustNnue>>,
-        open_nnue: Option<PyRef<'_, RustNnue>>,
+        mid_nnue: Option<&Bound<'_, PyAny>>,
+        open_nnue: Option<&Bound<'_, PyAny>>,
         spsa_weight: f32,
         nnue_weight: f32,
         open_spsa_weight: f32,
@@ -651,6 +653,8 @@ impl RustGame {
         exp_topk: usize,
         exp_margin: f32,
         exp_blend: f32,
+        use_nnue_discard: bool,
+        use_belief_robber: bool,
     ) -> PyResult<Bound<'py, PyTuple>> {
         let lp = LeafParams::from_slice(&params)
             .ok_or_else(|| PyValueError::new_err("Expected 39 params floats"))?;
@@ -659,15 +663,35 @@ impl RustGame {
                 .ok_or_else(|| PyValueError::new_err("Expected 39 open_params floats"))?,
             None => lp,
         };
+        let mid_ens = mid_nnue.and_then(|o| o.extract::<PyRef<'_, RustNnueEnsemble>>().ok());
+        let open_ens = open_nnue.and_then(|o| o.extract::<PyRef<'_, RustNnueEnsemble>>().ok());
+        let mid_vec = if mid_ens.is_some() {
+            Vec::new()
+        } else {
+            extract_nnue_list(mid_nnue)?
+        };
+        let open_vec = if open_ens.is_some() {
+            Vec::new()
+        } else {
+            extract_nnue_list(open_nnue)?
+        };
         let eval = HybridEval {
             params: &lp,
             open_params: &op,
-            mid_nnue: mid_nnue.as_deref().map(|n| &n.inner),
-            open_nnue: open_nnue.as_deref().map(|n| &n.inner),
+            mid_nnues: match &mid_ens {
+                Some(e) => &e.nets,
+                None => &mid_vec,
+            },
+            open_nnues: match &open_ens {
+                Some(e) => &e.nets,
+                None => &open_vec,
+            },
             spsa_weight,
             nnue_weight,
             open_spsa_weight,
             open_nnue_weight,
+            use_nnue_discard,
+            use_belief_robber,
         };
         let a = if exp_topk > 1 {
             choose_hybrid_expectimax_action(
@@ -688,7 +712,31 @@ impl RustGame {
     }
 }
 
-/// Fast Rust-native f32 NNUE MLP (96 -> h1 -> h2 -> 1 + optional linear skip).
+fn extract_nnue_list(obj: Option<&Bound<'_, PyAny>>) -> PyResult<Vec<NnueNet>> {
+    let Some(any) = obj else {
+        return Ok(Vec::new());
+    };
+    if any.is_none() {
+        return Ok(Vec::new());
+    }
+    if let Ok(ens) = any.extract::<PyRef<'_, RustNnueEnsemble>>() {
+        return Ok(ens.nets.clone());
+    }
+    if let Ok(single) = any.extract::<PyRef<'_, RustNnue>>() {
+        return Ok(vec![single.inner.clone()]);
+    }
+    if let Ok(list) = any.downcast::<PyList>() {
+        let mut out = Vec::with_capacity(list.len());
+        for item in list.iter() {
+            let r: PyRef<'_, RustNnue> = item.extract()?;
+            out.push(r.inner.clone());
+        }
+        return Ok(out);
+    }
+    Err(PyValueError::new_err("Expected None, RustNnue, or list[RustNnue]"))
+}
+
+/// Fast Rust-native f32 NNUE MLP (96 or 132 -> h1 -> h2 -> 1 + optional linear skip).
 #[pyclass]
 #[derive(Clone)]
 pub struct RustNnue {
@@ -717,20 +765,41 @@ impl RustNnue {
     }
 
     pub fn eval_features(&self, feats: Vec<f32>) -> PyResult<f32> {
-        if feats.len() != NNUE_FEATURES {
+        if feats.len() < self.inner.in_dim {
             return Err(PyValueError::new_err(format!(
-                "Expected {NNUE_FEATURES} features, got {}",
+                "Expected at least {} features, got {}",
+                self.inner.in_dim,
                 feats.len()
             )));
         }
-        let mut arr = [0.0f32; NNUE_FEATURES];
-        arr.copy_from_slice(&feats);
-        Ok(self.inner.eval_logit(&arr))
+        Ok(self.inner.eval_logit(&feats))
     }
 
     #[getter]
     pub fn num_features(&self) -> usize {
-        NNUE_FEATURES
+        self.inner.in_dim
+    }
+}
+
+/// Zero-copy ensemble of `RustNnue` models (avoids per-decision cloning from Python).
+#[pyclass]
+#[derive(Clone)]
+pub struct RustNnueEnsemble {
+    pub nets: Vec<NnueNet>,
+}
+
+#[pymethods]
+impl RustNnueEnsemble {
+    #[new]
+    pub fn new(models: Vec<PyRef<'_, RustNnue>>) -> Self {
+        Self {
+            nets: models.into_iter().map(|m| m.inner.clone()).collect(),
+        }
+    }
+
+    #[getter]
+    pub fn size(&self) -> usize {
+        self.nets.len()
     }
 }
 
@@ -1210,14 +1279,16 @@ fn slice_to_le_bytes_u16(v: &[u16]) -> Vec<u8> {
     open_eps=0.25,
     mid_eps=0.10,
     samples_per_game=10,
+    use_nnue_discard=false,
+    use_belief_robber=false,
 ))]
 #[allow(clippy::too_many_arguments)]
 pub fn collect_selfplay_data<'py>(
     py: Python<'py>,
     params: Vec<f32>,
     open_params: Option<Vec<f32>>,
-    mid_nnue: Option<PyRef<'_, RustNnue>>,
-    open_nnue: Option<PyRef<'_, RustNnue>>,
+    mid_nnue: Option<&Bound<'_, PyAny>>,
+    open_nnue: Option<&Bound<'_, PyAny>>,
     spsa_weight: f32,
     nnue_weight: f32,
     open_spsa_weight: f32,
@@ -1229,6 +1300,8 @@ pub fn collect_selfplay_data<'py>(
     open_eps: f32,
     mid_eps: f32,
     samples_per_game: usize,
+    use_nnue_discard: bool,
+    use_belief_robber: bool,
 ) -> PyResult<Bound<'py, PyDict>> {
     let lp = LeafParams::from_slice(&params)
         .ok_or_else(|| PyValueError::new_err("Expected 39 params floats"))?;
@@ -1237,20 +1310,22 @@ pub fn collect_selfplay_data<'py>(
             .ok_or_else(|| PyValueError::new_err("Expected 39 open_params floats"))?,
         None => lp,
     };
-    let mid_net = mid_nnue.map(|n| n.inner.clone());
-    let open_net = open_nnue.map(|n| n.inner.clone());
+    let mid_vec = extract_nnue_list(mid_nnue)?;
+    let open_vec = extract_nnue_list(open_nnue)?;
 
     let (feats, yw, yvd, gids, turns, elapsed) = py.allow_threads(move || {
         let t0 = Instant::now();
         let eval = HybridEval {
             params: &lp,
             open_params: &op,
-            mid_nnue: mid_net.as_ref(),
-            open_nnue: open_net.as_ref(),
+            mid_nnues: &mid_vec,
+            open_nnues: &open_vec,
             spsa_weight,
             nnue_weight,
             open_spsa_weight,
             open_nnue_weight,
+            use_nnue_discard,
+            use_belief_robber,
         };
         let chunks: Vec<_> = (0..num_games)
             .into_par_iter()
@@ -1308,13 +1383,15 @@ pub fn collect_selfplay_data<'py>(
     beam_width=10,
     max_depth=4,
     top_k_open=8,
+    use_nnue_discard=false,
+    use_belief_robber=false,
 ))]
 #[allow(clippy::too_many_arguments)]
 pub fn collect_opening_rct_data<'py>(
     py: Python<'py>,
     params: Vec<f32>,
     open_params: Option<Vec<f32>>,
-    mid_nnue: Option<PyRef<'_, RustNnue>>,
+    mid_nnue: Option<&Bound<'_, PyAny>>,
     spsa_weight: f32,
     nnue_weight: f32,
     num_games: usize,
@@ -1322,6 +1399,8 @@ pub fn collect_opening_rct_data<'py>(
     beam_width: usize,
     max_depth: usize,
     top_k_open: usize,
+    use_nnue_discard: bool,
+    use_belief_robber: bool,
 ) -> PyResult<Bound<'py, PyDict>> {
     let lp = LeafParams::from_slice(&params)
         .ok_or_else(|| PyValueError::new_err("Expected 39 params floats"))?;
@@ -1330,19 +1409,21 @@ pub fn collect_opening_rct_data<'py>(
             .ok_or_else(|| PyValueError::new_err("Expected 39 open_params floats"))?,
         None => lp,
     };
-    let mid_net = mid_nnue.map(|n| n.inner.clone());
+    let mid_vec = extract_nnue_list(mid_nnue)?;
 
     let (feats, yw, yvd, gids, elapsed) = py.allow_threads(move || {
         let t0 = Instant::now();
         let eval = HybridEval {
             params: &lp,
             open_params: &op,
-            mid_nnue: mid_net.as_ref(),
-            open_nnue: None,
+            mid_nnues: &mid_vec,
+            open_nnues: &[],
             spsa_weight,
             nnue_weight,
             open_spsa_weight: 1.0,
             open_nnue_weight: 0.0,
+            use_nnue_discard,
+            use_belief_robber,
         };
         let chunks: Vec<_> = (0..num_games)
             .into_par_iter()
@@ -1408,6 +1489,10 @@ pub fn collect_opening_rct_data<'py>(
     cand_exp_topk=0,
     cand_exp_margin=4.0,
     cand_exp_blend=0.5,
+    cand_nnue_discard=false,
+    cand_belief_robber=false,
+    opp_nnue_discard=false,
+    opp_belief_robber=false,
 ))]
 #[allow(clippy::too_many_arguments)]
 pub fn eval_hybrid_vs_hybrid<'py>(
@@ -1416,10 +1501,10 @@ pub fn eval_hybrid_vs_hybrid<'py>(
     opp_params: Vec<f32>,
     cand_open_params: Option<Vec<f32>>,
     opp_open_params: Option<Vec<f32>>,
-    cand_mid_nnue: Option<PyRef<'_, RustNnue>>,
-    cand_open_nnue: Option<PyRef<'_, RustNnue>>,
-    opp_mid_nnue: Option<PyRef<'_, RustNnue>>,
-    opp_open_nnue: Option<PyRef<'_, RustNnue>>,
+    cand_mid_nnue: Option<&Bound<'_, PyAny>>,
+    cand_open_nnue: Option<&Bound<'_, PyAny>>,
+    opp_mid_nnue: Option<&Bound<'_, PyAny>>,
+    opp_open_nnue: Option<&Bound<'_, PyAny>>,
     cand_spsa_w: f32,
     cand_nnue_w: f32,
     cand_open_spsa_w: f32,
@@ -1435,6 +1520,10 @@ pub fn eval_hybrid_vs_hybrid<'py>(
     cand_exp_topk: usize,
     cand_exp_margin: f32,
     cand_exp_blend: f32,
+    cand_nnue_discard: bool,
+    cand_belief_robber: bool,
+    opp_nnue_discard: bool,
+    opp_belief_robber: bool,
 ) -> PyResult<Bound<'py, PyDict>> {
     let cp = LeafParams::from_slice(&cand_params)
         .ok_or_else(|| PyValueError::new_err("Expected 39 cand_params floats"))?;
@@ -1450,32 +1539,36 @@ pub fn eval_hybrid_vs_hybrid<'py>(
             .ok_or_else(|| PyValueError::new_err("Expected 39 opp_open_params floats"))?,
         None => op,
     };
-    let c_mid = cand_mid_nnue.map(|n| n.inner.clone());
-    let c_open = cand_open_nnue.map(|n| n.inner.clone());
-    let o_mid = opp_mid_nnue.map(|n| n.inner.clone());
-    let o_open = opp_open_nnue.map(|n| n.inner.clone());
+    let c_mid = extract_nnue_list(cand_mid_nnue)?;
+    let c_open = extract_nnue_list(cand_open_nnue)?;
+    let o_mid = extract_nnue_list(opp_mid_nnue)?;
+    let o_open = extract_nnue_list(opp_open_nnue)?;
 
     let (w0, w1, pw, ps, pl, vp_sum, elapsed) = py.allow_threads(move || {
         let t0 = Instant::now();
         let cand = HybridEval {
             params: &cp,
             open_params: &cop,
-            mid_nnue: c_mid.as_ref(),
-            open_nnue: c_open.as_ref(),
+            mid_nnues: &c_mid,
+            open_nnues: &c_open,
             spsa_weight: cand_spsa_w,
             nnue_weight: cand_nnue_w,
             open_spsa_weight: cand_open_spsa_w,
             open_nnue_weight: cand_open_nnue_w,
+            use_nnue_discard: cand_nnue_discard,
+            use_belief_robber: cand_belief_robber,
         };
         let opp = HybridEval {
             params: &op,
             open_params: &oop,
-            mid_nnue: o_mid.as_ref(),
-            open_nnue: o_open.as_ref(),
+            mid_nnues: &o_mid,
+            open_nnues: &o_open,
             spsa_weight: opp_spsa_w,
             nnue_weight: opp_nnue_w,
             open_spsa_weight: opp_open_spsa_w,
             open_nnue_weight: opp_open_nnue_w,
+            use_nnue_discard: opp_nnue_discard,
+            use_belief_robber: opp_belief_robber,
         };
         let res: Vec<(u8, u8, i32, i32)> = (0..num_pairs)
             .into_par_iter()
@@ -1532,6 +1625,7 @@ pub fn eval_hybrid_vs_hybrid<'py>(
 fn catan_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<RustGame>()?;
     m.add_class::<RustNnue>()?;
+    m.add_class::<RustNnueEnsemble>()?;
     m.add_function(wrap_pyfunction!(benchmark_p_vs_p, m)?)?;
     m.add_function(wrap_pyfunction!(benchmark_fast_rollouts, m)?)?;
     m.add_function(wrap_pyfunction!(evaluate_py_candidates_rollouts, m)?)?;

@@ -15,9 +15,12 @@ use crate::state::{
     tile_has_player_building, Action, ColonistState, Prompt, BRICK, DEV_KNIGHT, DEV_MONOPOLY,
     DEV_ROAD_BUILDING, DEV_VP, DEV_YOP, ORE, SHEEP, WHEAT, WOOD,
 };
-use crate::topology::{EDGES, NODE_DEGREE, NODE_EDGES, NODE_TILES, NODE_TILE_COUNT, NO_IDX};
+use crate::topology::{
+    number_probability, EDGES, NODE_DEGREE, NODE_EDGES, NODE_TILES, NODE_TILE_COUNT, NO_IDX,
+};
 
-pub const NNUE_FEATURES: usize = 96;
+pub const NNUE_FEATURES_V1: usize = 96;
+pub const NNUE_FEATURES: usize = 132;
 const MAX_H1: usize = 256;
 const MAX_H2: usize = 128;
 const CHANCE_WIN_UTILITY: f32 = 220.0;
@@ -92,6 +95,89 @@ fn expansion_stats(state: &ColonistState, p: usize, prod: &[f32; 5], ports: u8) 
         }
     }
     (best_0, best_1, num_0)
+}
+
+#[inline]
+fn six_eight_prod(state: &ColonistState, p: usize) -> f32 {
+    let mut tot = 0.0f32;
+    let mut s = state.settlements[p];
+    while s != 0 {
+        let nid = s.trailing_zeros() as usize;
+        s &= s - 1;
+        let tc = NODE_TILE_COUNT[nid] as usize;
+        for i in 0..tc {
+            let tid = NODE_TILES[nid][i] as usize;
+            let num = state.tile_number[tid];
+            if num == 6 || num == 8 {
+                tot += number_probability(num);
+            }
+        }
+    }
+    let mut c = state.cities[p];
+    while c != 0 {
+        let nid = c.trailing_zeros() as usize;
+        c &= c - 1;
+        let tc = NODE_TILE_COUNT[nid] as usize;
+        for i in 0..tc {
+            let tid = NODE_TILES[nid][i] as usize;
+            let num = state.tile_number[tid];
+            if num == 6 || num == 8 {
+                tot += 2.0 * number_probability(num);
+            }
+        }
+    }
+    tot
+}
+
+#[inline]
+fn buildable_0_and_1_masks(state: &ColonistState, p: usize) -> (u64, u64) {
+    let b0 = state.reachable_nodes_mask(p) & state.board_buildable;
+    if state.roads_left[p] == 0 {
+        return (b0, 0u64);
+    }
+    let expand_from = state.road_expandable_nodes(p);
+    let occupied = state.roads[0] | state.roads[1];
+    let mut one_away = 0u64;
+    let mut ef = expand_from;
+    while ef != 0 {
+        let u = ef.trailing_zeros() as usize;
+        ef &= ef - 1;
+        let deg = NODE_DEGREE[u] as usize;
+        for i in 0..deg {
+            let eid = NODE_EDGES[u][i] as usize;
+            if ((occupied >> eid) & 1) == 0 {
+                let (a, b) = EDGES[eid];
+                let v = if a as usize == u { b } else { a };
+                one_away |= 1u64 << v;
+            }
+        }
+    }
+    (b0, one_away & state.board_buildable & !b0)
+}
+
+#[inline]
+fn has_road_plow_spot(state: &ColonistState, buildable_0: u64, opp: usize) -> bool {
+    let opp_roads = state.roads[opp];
+    if opp_roads == 0 || buildable_0 == 0 {
+        return false;
+    }
+    let mut m = buildable_0;
+    while m != 0 {
+        let nid = m.trailing_zeros() as usize;
+        m &= m - 1;
+        let deg = NODE_DEGREE[nid] as usize;
+        let mut inc = 0u8;
+        for i in 0..deg {
+            let eid = NODE_EDGES[nid][i] as usize;
+            if ((opp_roads >> eid) & 1) != 0 {
+                inc += 1;
+            }
+        }
+        if inc >= 2 {
+            return true;
+        }
+    }
+    false
 }
 
 #[inline]
@@ -320,21 +406,113 @@ pub fn extract_features(
         0.0
     };
 
+    // Block 7 (v2, 96..132): Public belief hand, bank scarcity, exact ports, army/VP urgency,
+    // contested spots, road-plow geometry, 6/8 concentration, liquidity, seat tempo.
+    for r in 0..5 {
+        f[96 + r] = state.belief.expected[opp][r] / 5.0;
+        f[101 + r] = (state.bank[r] as f32) / 19.0;
+        f[106 + r] = if (my_ports & (1u8 << r)) != 0 { 1.0 } else { 0.0 };
+        f[111 + r] = if (opp_ports & (1u8 << r)) != 0 { 1.0 } else { 0.0 };
+    }
+    let my_has_army = state.largest_army_holder as usize == p;
+    let opp_has_army = state.largest_army_holder as usize == opp;
+    let my_kp = state.devs_played[p][DEV_KNIGHT];
+    let opp_kp = state.devs_played[opp][DEV_KNIGHT];
+    if !my_has_army {
+        let needed = 3u8.max(opp_kp + 1).saturating_sub(my_kp);
+        if needed > 0 {
+            f[116] = 1.0 / (needed as f32);
+        }
+    }
+    if !opp_has_army {
+        let needed = 3u8.max(my_kp + 1).saturating_sub(opp_kp);
+        if needed > 0 {
+            f[117] = 1.0 / (needed as f32);
+        }
+    }
+    f[118] = 1.0 / (state.vps_to_win as f32 - my_vps).max(1.0);
+    f[119] = 1.0 / (state.vps_to_win as f32 - opp_vps).max(1.0);
+    f[120] = if !state.is_initial_build
+        && !state.has_played_dev[p]
+        && state.devs_in_hand[p][DEV_KNIGHT] > 0
+        && state.devs_owned_at_start[p][DEV_KNIGHT]
+    {
+        1.0
+    } else {
+        0.0
+    };
+    f[121] = if !state.is_initial_build
+        && state.dev_deck_len > 0
+        && can_afford_with_ports(my_hand, my_ports, &[0, 0, 1, 1, 1])
+    {
+        1.0
+    } else {
+        0.0
+    };
+    f[122] = if !state.is_initial_build
+        && state.roads_left[p] > 0
+        && can_afford_with_ports(my_hand, my_ports, &[1, 1, 0, 0, 0])
+    {
+        1.0
+    } else {
+        0.0
+    };
+
+    let (my_b0_mask, my_b1_mask) = buildable_0_and_1_masks(state, p);
+    let (opp_b0_mask, opp_b1_mask) = buildable_0_and_1_masks(state, opp);
+    let contested = (my_b0_mask | my_b1_mask) & (opp_b0_mask | opp_b1_mask);
+    f[123] = (contested.count_ones().min(4) as f32) / 4.0;
+    let mut best_cont = 0.0f32;
+    let mut cm = contested;
+    while cm != 0 {
+        let nid = cm.trailing_zeros() as usize;
+        cm &= cm - 1;
+        let q = node_quality(state, nid, &my_eff, my_ports);
+        if q > best_cont {
+            best_cont = q;
+        }
+    }
+    f[124] = best_cont * 2.0;
+    f[125] = if state.setts_left[p] > 0 && has_road_plow_spot(state, my_b0_mask, opp) {
+        1.0
+    } else {
+        0.0
+    };
+    f[126] = if state.setts_left[opp] > 0 && has_road_plow_spot(state, opp_b0_mask, p) {
+        1.0
+    } else {
+        0.0
+    };
+    f[127] = six_eight_prod(state, p) / my_raw_tot.max(0.05);
+    f[128] = six_eight_prod(state, opp) / opp_raw_tot.max(0.05);
+
+    let base_rate = if (my_ports & (1u8 << 5)) != 0 { 3u8 } else { 4u8 };
+    let mut liq = 0u32;
+    for r in 0..5 {
+        let rate = if (my_ports & (1u8 << r)) != 0 { 2 } else { base_rate };
+        liq += (my_hand[r] / rate) as u32;
+    }
+    f[129] = (liq.min(4) as f32) / 4.0;
+    f[130] = if p == 0 { 1.0 } else { 0.0 };
+    f[131] = if state.has_played_dev[p] { 1.0 } else { 0.0 };
+
     f
 }
 
 /// Fast zero-allocation f32 2-hidden-layer NNUE MLP with optional linear residual skip.
+/// Supports both v1 (`in_dim = 96`) and v2 (`in_dim = 132`) feature prefixes seamlessly!
 #[derive(Clone, Debug)]
 pub struct NnueNet {
+    pub in_dim: usize,
     pub h1: usize,
     pub h2: usize,
-    pub w1: Vec<f32>,     // [h1 * NNUE_FEATURES] row-major
+    pub w1: Vec<f32>,     // [h1 * in_dim] row-major
     pub b1: Vec<f32>,     // [h1]
     pub w2: Vec<f32>,     // [h2 * h1] row-major
     pub b2: Vec<f32>,     // [h2]
     pub w3: Vec<f32>,     // [h2]
     pub b3: f32,
-    pub w_skip: Vec<f32>, // empty or [NNUE_FEATURES]
+    pub w_skip: Vec<f32>, // empty or [in_dim]
 }
 
 impl NnueNet {
@@ -352,8 +530,17 @@ impl NnueNet {
         if h1 == 0 || h1 > MAX_H1 || h2 == 0 || h2 > MAX_H2 {
             return Err(format!("Unsupported NNUE dims h1={h1}, h2={h2}"));
         }
-        if w1.len() != h1 * NNUE_FEATURES || b1.len() != h1 {
-            return Err("Invalid w1/b1 dimensions".to_string());
+        if b1.len() != h1 {
+            return Err("Invalid b1 dimensions".to_string());
+        }
+        if w1.len() % h1 != 0 {
+            return Err("Invalid w1 dimensions (not divisible by h1)".to_string());
+        }
+        let in_dim = w1.len() / h1;
+        if in_dim != NNUE_FEATURES_V1 && in_dim != NNUE_FEATURES {
+            return Err(format!(
+                "Unsupported NNUE in_dim={in_dim} (expected {NNUE_FEATURES_V1} or {NNUE_FEATURES})"
+            ));
         }
         if w2.len() != h2 * h1 || b2.len() != h2 {
             return Err("Invalid w2/b2 dimensions".to_string());
@@ -361,10 +548,11 @@ impl NnueNet {
         if w3.len() != h2 {
             return Err("Invalid w3 dimensions".to_string());
         }
-        if !w_skip.is_empty() && w_skip.len() != NNUE_FEATURES {
+        if !w_skip.is_empty() && w_skip.len() != in_dim {
             return Err("Invalid w_skip dimensions".to_string());
         }
         Ok(Self {
+            in_dim,
             h1,
             h2,
             w1,
@@ -378,12 +566,13 @@ impl NnueNet {
     }
 
     #[inline]
-    pub fn eval_logit(&self, x: &[f32; NNUE_FEATURES]) -> f32 {
+    pub fn eval_logit(&self, x: &[f32]) -> f32 {
+        let d = self.in_dim;
         let mut a1 = [0.0f32; MAX_H1];
         for i in 0..self.h1 {
-            let row = &self.w1[i * NNUE_FEATURES..(i + 1) * NNUE_FEATURES];
+            let row = &self.w1[i * d..(i + 1) * d];
             let mut acc = self.b1[i];
-            for j in 0..NNUE_FEATURES {
+            for j in 0..d {
                 acc += row[j] * x[j];
             }
             a1[i] = if acc > 0.0 { acc } else { 0.0 };
@@ -404,7 +593,7 @@ impl NnueNet {
             out += self.w3[j] * a2[j];
         }
         if !self.w_skip.is_empty() {
-            for j in 0..NNUE_FEATURES {
+            for j in 0..d {
                 out += self.w_skip[j] * x[j];
             }
         }
@@ -432,17 +621,20 @@ impl NnueNet {
     }
 }
 
-/// Unified evaluator combining SPSA `LeafParams` + optional midgame NNUE + optional opening NNUE.
+/// Unified evaluator combining SPSA `LeafParams` + optional midgame/opening NNUE ensembles
+/// + optional NNUE-powered discard & public-belief expected robber steal!
 #[derive(Clone, Copy)]
 pub struct HybridEval<'a> {
     pub params: &'a LeafParams,
     pub open_params: &'a LeafParams,
-    pub mid_nnue: Option<&'a NnueNet>,
-    pub open_nnue: Option<&'a NnueNet>,
+    pub mid_nnues: &'a [NnueNet],
+    pub open_nnues: &'a [NnueNet],
     pub spsa_weight: f32,
     pub nnue_weight: f32,
     pub open_spsa_weight: f32,
     pub open_nnue_weight: f32,
+    pub use_nnue_discard: bool,
+    pub use_belief_robber: bool,
 }
 
 impl<'a> HybridEval<'a> {
@@ -468,10 +660,13 @@ impl<'a> HybridEval<'a> {
         if self.spsa_weight != 0.0 {
             v += self.spsa_weight * leaf_value_params(state, p, is_end_of_turn, cached_p7, self.params);
         }
-        if let Some(net) = self.mid_nnue {
-            if self.nnue_weight != 0.0 {
-                v += self.nnue_weight * net.eval_state(state, p, is_end_of_turn, cached_p7);
+        if !self.mid_nnues.is_empty() && self.nnue_weight != 0.0 {
+            let feats = extract_features(state, p, is_end_of_turn, cached_p7);
+            let mut sum = 0.0f32;
+            for net in self.mid_nnues {
+                sum += net.eval_logit(&feats);
             }
+            v += self.nnue_weight * (sum / (self.mid_nnues.len() as f32));
         }
         v
     }
@@ -482,12 +677,69 @@ impl<'a> HybridEval<'a> {
         if self.open_spsa_weight != 0.0 {
             v += self.open_spsa_weight * opening_completion_value_params(state, p, self.open_params);
         }
-        if let Some(net) = self.open_nnue {
-            if self.open_nnue_weight != 0.0 {
-                v += self.open_nnue_weight * net.eval_opening_antisym(state, p);
+        if !self.open_nnues.is_empty() && self.open_nnue_weight != 0.0 {
+            let f_me = extract_features(state, p, true, None);
+            let f_opp = extract_features(state, 1 - p, true, None);
+            let mut sum = 0.0f32;
+            for net in self.open_nnues {
+                sum += 0.5 * (net.eval_logit(&f_me) - net.eval_logit(&f_opp));
             }
+            v += self.open_nnue_weight * (sum / (self.open_nnues.len() as f32));
         }
         v
+    }
+
+    /// Evaluate moving the robber to `tid` (optionally stealing from `victim`), strictly hidden-info-safe!
+    #[inline]
+    pub fn eval_robber_move(
+        &self,
+        state: &ColonistState,
+        p: usize,
+        tid: u8,
+        victim: u8,
+        is_end_of_turn: bool,
+        cached_p7: Option<f32>,
+    ) -> f32 {
+        let mut sim = *state;
+        sim.robber_tile = tid;
+        sim.prompt = Prompt::PlayTurn;
+        if victim == NO_IDX || !self.use_belief_robber {
+            let mut v = self.eval_leaf(&sim, p, is_end_of_turn, cached_p7);
+            if victim != NO_IDX {
+                v += 1.35;
+            }
+            return v;
+        }
+        let opp = 1 - p;
+        let opp_tot = sim.hand_total(opp);
+        if opp_tot == 0 {
+            return self.eval_leaf(&sim, p, is_end_of_turn, cached_p7);
+        }
+        // Strictly hidden-info-safe: only update opponent public hand_total & public belief!
+        let mut w = sim.belief.expected[opp];
+        let wsum: f32 = w.iter().sum();
+        if wsum <= 1e-5 {
+            w = [0.2; 5];
+        } else {
+            for r in 0..5 {
+                w[r] /= wsum;
+            }
+        }
+        sim.hands[opp] = [opp_tot.saturating_sub(1), 0, 0, 0, 0];
+        let scale = ((opp_tot.saturating_sub(1)) as f32) / (opp_tot as f32);
+        for r in 0..5 {
+            sim.belief.expected[opp][r] *= scale;
+        }
+        let mut ev = 0.0f32;
+        for r in 0..5 {
+            if w[r] <= 1e-4 {
+                continue;
+            }
+            let mut s = sim;
+            s.hands[p][r] = s.hands[p][r].saturating_add(1);
+            ev += w[r] * self.eval_leaf(&s, p, is_end_of_turn, cached_p7);
+        }
+        ev
     }
 }
 
@@ -677,15 +929,12 @@ pub fn collect_hybrid_top_k_plans(
                 let mut best_after = sim;
                 for &ra in &r_acts {
                     if let Action::MoveRobber(tid, victim) = ra {
-                        let mut after = sim;
-                        after.robber_tile = tid;
-                        after.prompt = Prompt::PlayTurn;
-                        let mut v = eval.eval_leaf(&after, p, true, cached_p7);
-                        if victim != NO_IDX {
-                            v += 1.35;
-                        }
+                        let v = eval.eval_robber_move(&sim, p, tid, victim, true, cached_p7);
                         if v > best_k {
                             best_k = v;
+                            let mut after = sim;
+                            after.robber_tile = tid;
+                            after.prompt = Prompt::PlayTurn;
                             best_after = after;
                         }
                     }
@@ -703,12 +952,9 @@ pub fn collect_hybrid_top_k_plans(
                     sim.devs_played[p][DEV_MONOPOLY] += 1;
                     let gain = exp_steal.round() as u8;
                     sim.hands[p][res as usize] = sim.hands[p][res as usize].saturating_add(gain);
-                    let mut opp_rem = gain;
-                    for r in 0..5 {
-                        let take = sim.hands[opp][r].min(opp_rem);
-                        sim.hands[opp][r] -= take;
-                        opp_rem -= take;
-                    }
+                    let opp_tot = sim.hand_total(opp);
+                    sim.hands[opp] = [opp_tot.saturating_sub(gain), 0, 0, 0, 0];
+                    sim.belief.expected[opp][res as usize] = 0.0;
                     let v = eval.eval_leaf(&sim, p, true, cached_p7) + 0.55 * exp_steal;
                     push_cand(v, a, *state, true);
                 }
@@ -868,20 +1114,33 @@ pub fn choose_hybrid_action(
             }
             best_a
         }
-        Prompt::Discard => best_discard_action(state, p, &actions),
+        Prompt::Discard => {
+            if !eval.use_nnue_discard {
+                best_discard_action(state, p, &actions)
+            } else {
+                let cached_p7 = Some(state.dice.seven_probability(opp) as f32);
+                let mut best_a = actions[0];
+                let mut best_v = -1e9f32;
+                let mut dummy_rng = FastRng::new(1);
+                for &a in &actions {
+                    let mut sim = *state;
+                    apply_action(&mut sim, a, &mut dummy_rng);
+                    let v = eval.eval_leaf(&sim, p, false, cached_p7);
+                    if v > best_v {
+                        best_v = v;
+                        best_a = a;
+                    }
+                }
+                best_a
+            }
+        }
         Prompt::MoveRobber => {
             let cached_p7 = Some(state.dice.seven_probability(opp) as f32);
             let mut best_a = actions[0];
             let mut best_v = -1e9f32;
             for &a in &actions {
                 if let Action::MoveRobber(tid, victim) = a {
-                    let mut sim = *state;
-                    sim.robber_tile = tid;
-                    sim.prompt = Prompt::PlayTurn;
-                    let mut v = eval.eval_leaf(&sim, p, false, cached_p7);
-                    if victim != NO_IDX {
-                        v += 1.35;
-                    }
+                    let v = eval.eval_robber_move(state, p, tid, victim, false, cached_p7);
                     if v > best_v {
                         best_v = v;
                         best_a = a;
@@ -906,13 +1165,7 @@ pub fn choose_hybrid_action(
                     let mut best_k = -1e9f32;
                     for &ra in &r_acts {
                         if let Action::MoveRobber(tid, victim) = ra {
-                            let mut after = sim;
-                            after.robber_tile = tid;
-                            after.prompt = Prompt::PlayTurn;
-                            let mut v = eval.eval_leaf(&after, p, false, cached_p7);
-                            if victim != NO_IDX {
-                                v += 1.35;
-                            }
+                            let v = eval.eval_robber_move(&sim, p, tid, victim, false, cached_p7);
                             if v > best_k {
                                 best_k = v;
                             }

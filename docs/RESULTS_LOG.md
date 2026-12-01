@@ -763,6 +763,36 @@ across all 96 features verified at `0.00e+00` adversarial diff in `tests/test_ca
     - **`M:200` (`n=20`):** **`20/20` (`100.0%`, `+11.70` VP, `100%/100%` seats)**
 - **Verdict:** **New all-time overall champion (`RN`, `2,104–2,123 Elo`, `+708 Elo` vs prior champ Run 55 `N:`, `+186 Elo` vs `P` V2, `+125 Elo` vs Run 71 `RS`)**, running at `1.31 ms/decision` (`4.6x` faster than Python `P` V2) with verified `0.00e+00` hidden-info invariance.
 
+Run `73` upgraded `catan_rs/src/nnue.rs` to **132 strictly hidden-information-safe features**
+(+36 tactical/spatial/belief features: public opponent belief hand, bank scarcity, per-resource
+2:1 ports, army/VP proximity `1/(15-vp)`, playable knight / afford dev & road, contested spot
+count & quality, road-plow potential, 6/8 production share, hand liquidity, seat tempo) plus
+zero-copy **`RustNnueEnsemble`** multi-model inference:
+- **A/B diagnostics vs Run 72 `RN-v1` (`n=2,000` mirrored each):**
+  - NNUE-Discard (`-4.9 Elo`) and Public-Belief Robber (`-4.2 Elo`) tested slightly negative
+    and were left disabled by default.
+- **Gen-3 Self-Play Data & 5-Model Ensembles (`90,000` midgame + `85,000` RCT opening games):**
+  - Collected `60k RS + 30k RN-v1` midgame games (`959,920` 132-feature rows) + `60k RS + 25k RN-v1`
+    RCT opening games (`84,993` games), weighted `2.5x` on the `2,110-Elo` `RN-v1` trajectories.
+  - Trained 5 diverse CV-fold Midgame NNUEs (`256x96`, `192x96`, `192x128`, `256x128`, `224x96`;
+    best fold `BCE 0.3711`, `AUC 0.9109`; `max |py - rust| <= 7.6e-6`) and 5 Antisymmetric Opening
+    NNUEs (`192x64`, `128x64`, `192x96`, `192x64`, `160x64`; best fold `AUC 0.7643`).
+  - Untouched **4,000-game Rust holdouts** (`Ens5 mid(1.0, 18) + open(0.5, 20)`):
+    - **vs Run 72 `RN-v1`:** **`2,181/4,000` (`54.52%`, `+31.5 Elo`, `+0.57` VP, `511–330` sweeps, `z = +6.24`, `p = 4.3e-10`)**
+    - **vs Rust `P` V2:** **`3,110/4,000` (`77.75%`, `+217.3 Elo`, `+4.10` VP, `1,192–82` sweeps — 14.5-to-1 sweeps!)**
+- **Authoritative Python Evaluation of `RN` v2 (`nnue_mid_v2_ens5.json` + `nnue_open_v2_ens5.json`, `8.55 ms/decision`):**
+  - **Pre-committed held-out `dev` r102 (`n=400` mirrored each, `runs/73-rust-nnue-v2/confirm_r102_n400.json`):**
+    - vs Python `P` V2: **`296/400` (`74.00%`, CI `[69.5%, 78.1%]`, `+3.76` VP, `106–10` sweeps, `p = 4.95e-19`, `+181.7 Elo`)**
+    - vs Run 72 `RN-v1`: **`205/400` (`51.25%`, CI `[46.4%, 56.1%]`, `+0.09` VP, `42–37` sweeps, `+8.7 Elo`)**
+  - **Locked `final` r29 (`R/W/VP/F` `n=100`, `AB:2` `n=20`, `M:200` `n=20`) + `final` r30 (`F` `n=200`):**
+    - `R / W / VP`: **`100/100` each (`100.0%`, `+12.79 / +12.59 / +12.62` VP)** — PASS (Wilson LB `96.3%`)
+    - **`F` (`final` r29 `n=100`):** **`96/100` (`96.0%`, `+7.79` VP, `0.956` weighted, `4/4` strict Wilson LB gates)**
+    - **`F` (`final` r30 `n=200`):** **`196/200` (`98.0%`, CI `[95.0%, 99.2%]`, `+7.68` VP, `98%/98%` seats -> `2,176 Elo`)**
+    - **Combined locked `final` vs `F` (`n=300`):** **`292/300` (`97.33%`, CI `[94.8%, 98.6%]`, `+7.72` VP -> `2,125–2,145 Elo` — new all-time record!)**
+    - **`AB:2` (`n=20`):** **`20/20` (`100.0%`, `+7.90` VP, `77.1` turns)**
+    - **`M:200` (`n=20`):** **`20/20` (`100.0%`, `+11.60` VP, `71.6` turns)**
+- **Verdict:** **New all-time overall champion (`RN` v2 `Ens5`, `~2,125–2,145 Elo`)**, proven `+31.5 Elo` (`p = 4.3e-10`) over Run 72 `RN-v1` and `+217.3 Elo` over `P` V2 on 4,000-game Rust holdouts with `97.3%` (`292/300`, `98.0%` r30) locked `final` vs `F` and `20/20` sweeps of `AB:2` and `M:200` (while `RN-v1` remains bundled for `1.31 ms` ultra-fast play).
+
 ## Record a corrected result
 
 ```bash
