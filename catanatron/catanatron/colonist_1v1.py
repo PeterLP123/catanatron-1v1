@@ -61,18 +61,15 @@ def create_colonist_1v1_game(
     settings: Colonist1v1Settings = COLONIST_1V1_SETTINGS,
 ) -> Game:
     """Create a ``Game`` configured for Colonist.io 1v1."""
+    if settings == COLONIST_1V1_SETTINGS:
+        return Game(players, seed=seed, colonist_1v1=True)
+
     validate_colonist_1v1_players(players)
-    catan_map = build_map(settings.map_type, settings.number_placement)
     return Game(
         players,
         seed=seed,
-        vps_to_win=settings.vps_to_win,
-        discard_limit=settings.discard_limit,
-        friendly_robber=settings.friendly_robber,
-        friendly_robber_vp_threshold=settings.friendly_robber_vp_threshold,
-        friendly_robber_use_visible_vp=settings.friendly_robber_use_visible_vp,
-        dice_mode=settings.dice_mode,
-        catan_map=catan_map,
+        catan_map=build_map(settings.map_type, settings.number_placement, seed=seed),
+        **colonist_1v1_game_kwargs(settings),
     )
 
 

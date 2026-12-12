@@ -15,7 +15,6 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from catanatron.models.player import Color, Player
-from catanatron.players.colonist_planner import ColonistPlannerPlayer
 
 if TYPE_CHECKING:
     from catanatron.game import Game
@@ -24,6 +23,17 @@ if TYPE_CHECKING:
 DEFAULT_SPSA_PARAMS_PATH = Path(__file__).with_name("spsa_leaf_params_v1.json")
 DEFAULT_MID_NNUE_PATH = Path(__file__).with_name("nnue_mid_v2_ens5.json")
 DEFAULT_OPEN_NNUE_PATH = Path(__file__).with_name("nnue_open_v2_ens5.json")
+
+
+def _require_rust_extension(code: str) -> None:
+    try:
+        # Import a symbol because the source directory is also a namespace package.
+        from catan_rs import RustGame  # noqa: F401
+    except ImportError as exc:
+        raise ValueError(
+            f"Player {code} requires the compiled catan_rs extension. "
+            "Run `python -m pip install ./catan_rs` from the repository root."
+        ) from exc
 
 
 def _build_rust_nnue(cfg: dict):
@@ -64,7 +74,10 @@ def _match_playable_action(playable_actions: list["Action"], kind: str, val, c2i
             av = tuple(av)
         if ak == kind and av == val:
             return action
-    return playable_actions[0]
+    raise RuntimeError(
+        f"Rust planner returned {kind} {val!r}, which did not match any of "
+        f"the {len(playable_actions)} legal Python actions"
+    )
 
 
 @functools.lru_cache(maxsize=8)
@@ -90,13 +103,7 @@ class RustSpsaPlannerPlayer(Player):
         max_depth: int = 4,
     ) -> None:
         super().__init__(color)
-        try:
-            import catan_rs  # noqa: F401
-        except ImportError as exc:
-            raise ValueError(
-                "Player RS requires the compiled `catan_rs` Rust extension; "
-                "build it with `maturin develop --release --manifest-path catan_rs/Cargo.toml`"
-            ) from exc
+        _require_rust_extension("RS")
 
         resolved_params = (
             str(DEFAULT_SPSA_PARAMS_PATH)
@@ -112,16 +119,16 @@ class RustSpsaPlannerPlayer(Player):
             if opening_model_path not in (None, "", "None", "none")
             else None
         )
-        self._opening_planner: ColonistPlannerPlayer | None = (
-            ColonistPlannerPlayer(
+        self._opening_planner = None
+        if self.opening_model_path is not None:
+            from catanatron.players.colonist_planner import ColonistPlannerPlayer
+
+            self._opening_planner = ColonistPlannerPlayer(
                 color,
                 leaf_model_path=self.opening_model_path,
                 leaf_blend=1.0,
                 port_aware_opening=True,
             )
-            if self.opening_model_path is not None
-            else None
-        )
 
     def decide(self, game: "Game", playable_actions: list["Action"]) -> "Action":
         if len(playable_actions) <= 1:
@@ -163,13 +170,7 @@ class RustNnuePlannerPlayer(Player):
         open_spsa_weight: float = 0.5,
     ) -> None:
         super().__init__(color)
-        try:
-            import catan_rs  # noqa: F401
-        except ImportError as exc:
-            raise ValueError(
-                "Player RN requires the compiled `catan_rs` Rust extension; "
-                "build it with `maturin develop --release --manifest-path catan_rs/Cargo.toml`"
-            ) from exc
+        _require_rust_extension("RN")
 
         resolved_params = (
             str(DEFAULT_SPSA_PARAMS_PATH)

@@ -24,6 +24,9 @@ The upstream React UI, Flask API, database replay service, experimental package,
 
 ## Performance highlights
 
+These results predate the [road scoring and seed fixes](docs/RULES.md#replaying-an-experiment).
+For a fresh comparison, run both agents on the same engine revision and paired seeds.
+
 All evaluations use the Colonist 1v1 preset (15 VP, balanced dice, friendly robber, discard limit 9) and enforce the repository's **hidden-information boundary** (zero access to opponent hand composition, hidden dev cards, hidden VPs, opponent 7-discard identities, or dev-deck order).
 
 ![Elo progression across Runs 22–73](docs/assets/elo_over_experiments.png)
@@ -68,6 +71,19 @@ make test-1v1
 catanatron-play --colonist-1v1 --players=F,F --num=10
 ```
 
+For `RS` and `RN`, install Rust and Cargo, then build the optional
+extension from the repository root. Repeat the install after changing Rust code.
+
+```bash
+python -m pip install ./catan_rs
+catanatron-play --colonist-1v1 --players=RN,RS --num=1 --seed=42
+python -m pytest -q tests/test_catan_rs_parity.py
+```
+
+The Python package includes the planner weights. The parity tests require the
+development and training dependencies above. CI installs both packages and
+plays a game outside the checkout before running the suite.
+
 Run a short training smoke test:
 
 ```bash
@@ -103,8 +119,6 @@ python examples/colonist_1v1_evaluate.py \
   --protocol fast --num-games 200 --gates --eval-kind final \
   --gate-mode lower_bound --report runs/my_bot/final_benchmark.json
 ```
-
-If you run the optional PPO step, evaluate it with `--agent L:runs/my_bot/colonist_maskable_ppo.zip`.
 
 See [the training guide](docs/TRAINING.md) for feature profiles, BC objectives, distillation, PPO settings, evidence suites, artifacts, and troubleshooting. Historical model numbers recorded before the 2026-07-12 evaluation-accounting fix are provisional; see [the results log](docs/RESULTS_LOG.md) before comparing checkpoints.
 
@@ -143,6 +157,8 @@ Player specifications are accepted by `catanatron-play` and the evaluation scrip
 | `VP` | Immediate victory-point greedy baseline |
 | `F` | Hand-crafted value-function player |
 | `P` | Hidden-info-safe Colonist 1v1 planner (opening minimax + beam + public card counter) |
+| `RS` | Rust SPSA beam planner |
+| `RN` | Rust NNUE ensemble with SPSA beam search |
 | `G:N` | Greedy player using `N` playouts per action |
 | `M:N` | Monte Carlo tree search with `N` simulations |
 | `AB:D` | Alpha-beta search to depth `D` |

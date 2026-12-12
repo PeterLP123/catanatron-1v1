@@ -3,7 +3,10 @@ from unittest.mock import MagicMock, patch
 
 from catanatron.state_functions import (
     get_actual_victory_points,
+    get_longest_road_color,
+    get_longest_road_length,
     get_player_freqdeck,
+    get_visible_victory_points,
     player_clean_turn,
     player_has_rolled,
 )
@@ -30,7 +33,7 @@ from catanatron.models.enums import (
 )
 from catanatron.models.player import Color, RandomPlayer, SimplePlayer
 from catanatron.players.tree_search_utils import list_prunned_actions
-from tests.utils import build_initial_placements
+from tests.utils import build_initial_placements, prepare_road_cut
 
 
 def test_initial_build_phase():
@@ -352,6 +355,24 @@ def test_play_road_building(fake_roll_dice):
     game.play_tick()
     assert not game.state.is_road_building
     assert game.state.free_roads_available == 0
+
+
+def test_settlement_cut_revokes_longest_road_and_both_point_totals():
+    game = Game([SimplePlayer(Color.RED), SimplePlayer(Color.BLUE)], seed=42)
+    settlement = prepare_road_cut(game, close_loop=False)
+    state = game.state
+    owner, cutter = state.colors
+    assert get_longest_road_color(state) == owner
+    assert get_visible_victory_points(state, owner) == 4
+    assert get_actual_victory_points(state, owner) == 4
+
+    game.execute(settlement)
+    assert get_longest_road_length(state, owner) == 3
+    assert get_longest_road_color(state) is None
+    assert state.board.road_color is None
+    assert get_visible_victory_points(state, owner) == 2
+    assert get_actual_victory_points(state, owner) == 2
+    assert get_visible_victory_points(state, cutter) == 3
 
 
 def test_longest_road_steal():

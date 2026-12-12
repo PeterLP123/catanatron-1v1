@@ -1,6 +1,5 @@
 import os
 import importlib.util
-import random
 from dataclasses import dataclass
 from typing import Literal, Union
 
@@ -355,10 +354,9 @@ def play_batch_core(num_games, players, game_config, accumulators=[]):
         game_seed = (
             game_config.seed + game_index if game_config.seed is not None else None
         )
-        if game_seed is not None:
-            # Map construction also consumes the module RNG, so seed before it.
-            random.seed(game_seed)
-        catan_map = build_map(game_config.map_type, game_config.number_placement)
+        catan_map = build_map(
+            game_config.map_type, game_config.number_placement, seed=game_seed
+        )
         if game_config.colonist_1v1:
             game = Game(
                 players,

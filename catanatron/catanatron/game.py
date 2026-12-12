@@ -129,6 +129,7 @@ class Game:
             initialize (bool, optional): Whether to initialize. Defaults to True.
         """
         if initialize:
+            self.seed = seed if seed is not None else random.randrange(sys.maxsize)
             if colonist_1v1:
                 from catanatron.colonist_1v1 import (
                     COLONIST_1V1_SETTINGS,
@@ -154,9 +155,9 @@ class Game:
                     catan_map = build_map(
                         COLONIST_1V1_SETTINGS.map_type,
                         COLONIST_1V1_SETTINGS.number_placement,
+                        seed=self.seed,
                     )
 
-            self.seed = seed if seed is not None else random.randrange(sys.maxsize)
             random.seed(self.seed)
 
             # Seeded simulations need stable IDs so regenerated datasets keep

@@ -51,6 +51,30 @@ observation, info = env.reset(seed=42)
 
 The Gym learning player is player 0 (`Color.BLUE`). Supply one opponent through `config["enemies"]` or the self-play wrapper.
 
+## Replaying an experiment
+
+With an explicit seed, the CLI, `create_colonist_1v1_game` and
+`Game(..., colonist_1v1=True)` use the same map generation sequence. The game
+seeds seating, development cards and dice separately from the map. Supply the
+same player order and seat settings when comparing runs. An explicit
+`catan_map` takes precedence. Earlier Python callers could get different maps
+from the same seed if other code had used the random generator first.
+
+An opponent's building stops road expansion and splits a route at that
+intersection. The edges ending there still count, including both ends of a cut
+loop. Longest Road requires at least five connected edges. The holder keeps a
+tie for first place. If a cut leaves no eligible holder, the former holder
+loses two visible and actual points.
+
+Earlier engine revisions could allow illegal extensions or score a cut road
+incorrectly. These changes can alter legal moves, training labels and winners.
+Keep earlier scores with their original engine revision and rerun both sides
+of any comparison on the same revision. With the Rust extension installed,
+`python -m pytest -q tests/test_catan_rs_parity.py` compares legal moves and
+state through the winning turn in 15 planner games and 100 random or
+build-weighted games. Both engines replay the same dice rolls, card draws
+and robber outcomes.
+
 ## Accuracy boundary
 
 “Colonist-style” means the simulator applies the settings above to Catanatron's game engine. It is not a claim that every behavior of the current Colonist service has been independently verified. External rules can change, and this project has no service integration.

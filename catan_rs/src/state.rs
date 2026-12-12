@@ -430,6 +430,8 @@ impl ColonistState {
                 }
                 let nxt = adj_nb[node][i] as usize;
                 if (opp_buildings & (1u64 << nxt)) != 0 {
+                    // The edge counts even when the trail ends at an opposing building.
+                    best = best.max(1);
                     continue;
                 }
                 let sub = 1 + dfs(nxt, used_edges | bit, opp_buildings, adj_nb, adj_eid, deg);

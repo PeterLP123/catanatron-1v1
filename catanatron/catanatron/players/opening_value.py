@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 
 from catanatron.models.board import STATIC_GRAPH
-from catanatron.models.enums import RESOURCES, ROAD, SETTLEMENT, ActionType
+from catanatron.models.enums import RESOURCES, SETTLEMENT, ActionType
 from catanatron.models.map import number_probability
 from catanatron.models.player import Color
 from catanatron.state_functions import get_enemy_colors, get_player_buildings

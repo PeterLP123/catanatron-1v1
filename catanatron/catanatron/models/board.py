@@ -105,7 +105,7 @@ class Board:
             node_id (int): where to build
             initial_build_phase (bool, optional):
                 Whether this is part of initial building phase, so as to skip
-                connectedness validation. Defaults to True.
+                connectedness validation. Defaults to False.
         """
         buildable = self.buildable_node_ids(
             color, initial_build_phase=initial_build_phase
@@ -123,41 +123,33 @@ class Board:
         previous_road_color = self.road_color
         if initial_build_phase:
             self.connected_components[color].append({node_id})
-        else:
-            # Maybe cut connected components.
-            edges_by_color = defaultdict(list)
-            for edge in STATIC_GRAPH.edges(node_id):
-                edges_by_color[self.roads.get(edge, None)].append(edge)
 
-            for edge_color, edges in edges_by_color.items():
-                if edge_color == color or edge_color is None:
-                    continue  # ignore
-                if len(edges) == 2:  # rip, edge_color has been plowed
-                    # consider cut was at b=node_id for edges (a, b) and (b, c)
-                    a = [n for n in edges[0] if n != node_id].pop()
-                    c = [n for n in edges[1] if n != node_id].pop()
+        # A blocked intersection is still a road endpoint, but can no longer
+        # connect two roads or be used to extend the opponent's network.
+        blocked = defaultdict(list)
+        for neighbor, edge, _ in _STATIC_ADJACENCY[node_id]:
+            owner = self.roads.get(edge)
+            if owner is not None and owner != color:
+                blocked[owner].append(neighbor)
+        for owner, neighbors in blocked.items():
+            components = self.connected_components[owner]
+            index = self._get_connected_component_index(node_id, owner)
+            if len(neighbors) == 1:
+                components[index].remove(node_id)
+                continue
 
-                    # do dfs from a adding all encountered nodes
-                    a_nodeset = self.dfs_walk(a, edge_color)
-                    c_nodeset = self.dfs_walk(c, edge_color)
-
-                    # split this components on here.
-                    b_index = self._get_connected_component_index(node_id, edge_color)
-                    del self.connected_components[edge_color][b_index]
-                    self.connected_components[edge_color].append(a_nodeset)
-                    self.connected_components[edge_color].append(c_nodeset)
-
-                    # Update longest road by plowed player. Compare again with all
-                    self.road_lengths[edge_color] = max(
-                        (
-                            _longest_acyclic_path_length(self, component, edge_color)
-                            for component in self.connected_components[edge_color]
-                        ),
-                        default=0,
-                    )
-                    self.road_color, self.road_length = max(
-                        self.road_lengths.items(), key=lambda e: e[1]
-                    )
+            # A loop can still join the two neighbors via another route.
+            del components[index]
+            seen = set()
+            for neighbor in neighbors:
+                if neighbor not in seen:
+                    part = self.dfs_walk(neighbor, owner)
+                    components.append(part)
+                    seen.update(part)
+            self.road_lengths[owner] = max(
+                _longest_acyclic_path_length(self, part, owner) for part in components
+            )
+            self._update_longest_road()
 
         self.board_buildable_ids.discard(node_id)
         for n in STATIC_GRAPH.neighbors(node_id):
@@ -178,21 +170,25 @@ class Board:
             Set[int]: Nodes that are "connected" to this one
                 by roads of the color player.
         """
-        agenda = [node_id]  # assuming node_id is owned.
+        agenda = [node_id]
         visited = set()
-
-        while len(agenda) != 0:
-            n = agenda.pop()
-            visited.add(n)
-
-            if self.is_enemy_node(n, color):
-                continue  # end of the road
-
-            neighbors = [v for v in STATIC_GRAPH.neighbors(n) if v not in visited]
-            expandable = [v for v in neighbors if self.roads.get((n, v), None) == color]
-            agenda.extend(expandable)
-
+        while agenda:
+            node = agenda.pop()
+            if node in visited or self.is_enemy_node(node, color):
+                continue
+            visited.add(node)
+            for neighbor, edge, _ in _STATIC_ADJACENCY[node]:
+                if neighbor not in visited and self.roads.get(edge) == color:
+                    agenda.append(neighbor)
         return visited
+
+    def _update_longest_road(self):
+        length = max(self.road_lengths.values(), default=0)
+        leaders = [c for c, n in self.road_lengths.items() if n == length and n >= 5]
+        # A tied incumbent keeps the award. A tie between challengers leaves it vacant.
+        if self.road_color not in leaders:
+            self.road_color = leaders[0] if len(leaders) == 1 else None
+        self.road_length = length if self.road_color is not None else 0
 
     def _get_connected_component_index(self, node_id, color):
         for i, component in enumerate(self.connected_components[color]):
@@ -239,8 +235,7 @@ class Board:
         candidate_length = _longest_acyclic_path_length(self, component, color)
         self.road_lengths[color] = max(self.road_lengths[color], candidate_length)
         if candidate_length >= 5 and candidate_length > self.road_length:
-            self.road_color = color
-            self.road_length = candidate_length
+            self._update_longest_road()
 
         self.buildable_edges_cache = {}  # Reset buildable_edges
         return previous_road_color, self.road_color, self.road_lengths
@@ -267,13 +262,7 @@ class Board:
 
         expandable = set()
 
-        # All nodes for this color.
-        # TODO(tonypr): Explore caching for 'expandable_nodes'?
-        # The 'expandable_nodes' set should only increase in size monotonically I think.
-        # We can take advantage of that.
-        expandable_nodes = set()
-        expandable_nodes = expandable_nodes.union(*self.connected_components[color])
-
+        expandable_nodes = set().union(*self.connected_components[color])
         candidate_edges = self.buildable_subgraph.edges(expandable_nodes)
         for edge in candidate_edges:
             if self.get_edge_color(edge) is None:
@@ -296,12 +285,7 @@ class Board:
         return resources
 
     def find_connected_components(self, color: Color):
-        """
-        Returns:
-            nx.Graph[]: connected subgraphs. subgraphs
-                might include nodes that color doesnt own (on the way and on ends),
-                just to make it is "closed" and easier for buildable_nodes to operate.
-        """
+        """Return connected sets of nodes from which this player can extend roads."""
         return self.connected_components[color]
 
     def continuous_roads_by_player(self, color: Color):
@@ -369,25 +353,38 @@ class Board:
         return self.get_edge_color(edge) == color
 
 
-def _longest_acyclic_path_length(board: Board, node_set: Set[int], color: Color) -> int:
-    """Fast zero-allocation bitmask DFS returning exact longest acyclic road length."""
+def _longest_acyclic_path_length(
+    board: Board,
+    node_set: Set[int],
+    color: Color,
+    best_path: List[Tuple[int, int]] | None = None,
+) -> int:
+    """Find the longest edge-simple trail, optionally recording its edges."""
     roads = board.roads
-    buildings = board.buildings
     best = 0
+    path = [] if best_path is not None else None
 
     def dfs(node: int, visited_mask: int, depth: int) -> None:
         nonlocal best
         if depth > best:
             best = depth
+            if best_path is not None and path is not None:
+                best_path[:] = path
+        if node not in node_set:
+            return  # Count the road into an enemy building, then stop.
         for neighbor, edge, bit in _STATIC_ADJACENCY[node]:
-            if visited_mask & bit:
+            if visited_mask & bit or roads.get(edge) != color:
                 continue
-            if roads.get(edge) != color:
-                continue
-            b = buildings.get(neighbor)
-            if b is not None and b[0] != color:
-                continue
-            dfs(neighbor, visited_mask | bit, depth + 1)
+            if path is not None:
+                path.append(edge)
+            # Blocked endpoints aren't in the set of starting nodes. Traverse
+            # their first edge inward so a trail may have two blocked ends.
+            if depth == 0 and neighbor not in node_set:
+                dfs(node, bit, 1)
+            else:
+                dfs(neighbor, visited_mask | bit, depth + 1)
+            if path is not None:
+                path.pop()
 
     for start_node in node_set:
         dfs(start_node, 0, 0)
@@ -395,26 +392,6 @@ def _longest_acyclic_path_length(board: Board, node_set: Set[int], color: Color)
 
 
 def longest_acyclic_path(board: Board, node_set: Set[int], color: Color):
-    roads = board.roads
-    buildings = board.buildings
     best_path: List[Tuple[int, int]] = []
-
-    def dfs(node: int, visited_mask: int, path: List[Tuple[int, int]]) -> None:
-        nonlocal best_path
-        if len(path) > len(best_path):
-            best_path = path.copy()
-        for neighbor, edge, bit in _STATIC_ADJACENCY[node]:
-            if visited_mask & bit:
-                continue
-            if roads.get(edge) != color:
-                continue
-            b = buildings.get(neighbor)
-            if b is not None and b[0] != color:
-                continue
-            path.append(edge)
-            dfs(neighbor, visited_mask | bit, path)
-            path.pop()
-
-    for start_node in node_set:
-        dfs(start_node, 0, [])
+    _longest_acyclic_path_length(board, node_set, color, best_path)
     return best_path
