@@ -50,6 +50,9 @@ catanatron-play = "catanatron.cli.play:simulate"
 [tool.setuptools.packages.find]
 where = ["catanatron"]
 
+[tool.setuptools.package-data]
+"catanatron.players" = ["spsa_leaf_params_*.json", "nnue_*.json", "nnue_*.json.gz"]
+
 [tool.black]
 target-version = ["py311"]
 

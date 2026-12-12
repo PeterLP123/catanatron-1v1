@@ -283,6 +283,52 @@ def test_building_road_to_enemy_works_well():
     # Test building towards enemy works well.
     assert len(board.find_connected_components(Color.RED)) == 1
     assert len(board.find_connected_components(Color.RED)[0]) == 3
+    assert board.road_lengths[Color.RED] == 3
+    assert len(board.continuous_roads_by_player(Color.RED)[0]) == 3
+
+
+def test_settlement_on_road_tip_blocks_expansion_only_from_that_end():
+    board = Board()
+    board.build_settlement(Color.RED, 0, True)
+    board.build_settlement(Color.RED, 4, True)
+    board.build_road(Color.RED, (0, 1))
+    board.build_road(Color.RED, (1, 2))
+    board.build_settlement(Color.BLUE, 8, True)
+    board.build_road(Color.BLUE, (8, 9))
+    board.build_road(Color.BLUE, (9, 2))
+
+    assert (2, 3) in board.buildable_edges(Color.RED)
+    board.build_settlement(Color.BLUE, 2)
+    assert (2, 3) not in board.buildable_edges(Color.RED)
+    with pytest.raises(ValueError, match="Invalid Road Placement"):
+        board.build_road(Color.RED, (3, 2))
+
+    # The same edge is legal once Red approaches it from the other side.
+    board.build_road(Color.RED, (4, 3))
+    board.build_road(Color.RED, (3, 2))
+    assert len(board.find_connected_components(Color.RED)) == 2
+    assert board.road_lengths[Color.RED] == 2
+
+
+def test_cut_road_counts_both_blocked_ends_without_joining_components():
+    board = Board()
+    board.build_settlement(Color.RED, 0, True)
+    board.build_settlement(Color.BLUE, 4, True)
+    for edge in [(0, 1), (1, 2), (2, 3), (3, 4)]:
+        board.build_road(Color.RED, edge)
+    board.build_settlement(Color.BLUE, 8, True)
+    board.build_road(Color.BLUE, (8, 9))
+    board.build_road(Color.BLUE, (9, 2))
+    board.build_settlement(Color.BLUE, 2)
+
+    assert board.road_color is None
+    assert board.road_length == 0
+    assert board.road_lengths[Color.RED] == 2
+    paths = board.continuous_roads_by_player(Color.RED)
+    assert {frozenset(path) for path in paths} == {
+        frozenset({(0, 1), (1, 2)}),
+        frozenset({(2, 3), (3, 4)}),
+    }
 
 
 def test_building_into_enemy_doesnt_merge_components():

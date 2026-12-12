@@ -198,9 +198,29 @@ def test_cut_but_not_disconnected():
     )
     assert len(board.find_connected_components(Color.RED)) == 1
 
-    board.build_settlement(Color.BLUE, 2, initial_build_phase=True)
+    board.build_settlement(Color.BLUE, 8, initial_build_phase=True)
+    board.build_road(Color.BLUE, (8, 9))
+    board.build_road(Color.BLUE, (9, 2))
+    board.build_settlement(Color.BLUE, 2)
     assert len(board.find_connected_components(Color.RED)) == 1
+    assert board.road_lengths[Color.RED] == 6
     assert (
         max(map(lambda path: len(path), board.continuous_roads_by_player(Color.RED)))
         == 6
     )
+
+
+def test_cut_to_a_tie_preserves_the_holder_regardless_of_build_order():
+    board = Board()
+    board.build_settlement(Color.BLUE, 25, True)
+    board.build_settlement(Color.RED, 0, True)
+    for edge in [(25, 26), (26, 27), (27, 8), (8, 9), (9, 2)]:
+        board.build_road(Color.BLUE, edge)
+    for edge in [(0, 1), (1, 2), (2, 3), (3, 4), (4, 5), (5, 16), (16, 18)]:
+        board.build_road(Color.RED, edge)
+    assert board.road_color is Color.RED
+
+    board.build_settlement(Color.BLUE, 2)
+    assert board.road_lengths == {Color.BLUE: 5, Color.RED: 5}
+    assert board.road_color is Color.RED
+    assert board.road_length == 5

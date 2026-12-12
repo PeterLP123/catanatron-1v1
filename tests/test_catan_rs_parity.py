@@ -2,11 +2,10 @@
 
 from __future__ import annotations
 
-import random
-
 import pytest
 
-catan_rs = pytest.importorskip("catan_rs")
+# The source directory is also importable as an empty namespace package.
+catan_rs = pytest.importorskip("catan_rs.catan_rs")
 
 from catanatron.colonist_1v1 import create_colonist_1v1_game
 from catanatron.models.enums import (
@@ -15,12 +14,13 @@ from catanatron.models.enums import (
     ActionPrompt,
     ActionType,
 )
-from catanatron.models.player import Color
+from catanatron.models.player import Color, RandomPlayer
 from catanatron.players.colonist_planner import (
     ColonistPlannerPlayer,
     _public_seven_probability,
 )
 from catanatron.players.value import ValueFunctionPlayer
+from catanatron.players.weighted_random import WeightedRandomPlayer
 from catanatron.state_functions import (
     get_actual_victory_points,
     get_largest_army,
@@ -30,6 +30,7 @@ from catanatron.state_functions import (
     get_visible_victory_points,
     player_key,
 )
+from tests.utils import prepare_road_cut
 
 
 def _py_action_to_canonical(action, color_to_idx: dict[Color, int]):
@@ -85,54 +86,66 @@ def _py_summary(game) -> dict:
     }
 
 
-def test_rust_engine_exact_rule_parity_across_full_colonist_games():
-    """Verify 100% legal-action and state-transition parity across 15 full Colonist 1v1 games."""
+@pytest.mark.parametrize(
+    "close_loop, expected_length, holder", [(False, 3, None), (True, 6, 0)]
+)
+def test_settlement_cut_parity(close_loop, expected_length, holder):
+    game = create_colonist_1v1_game(
+        [ValueFunctionPlayer(Color.RED), ValueFunctionPlayer(Color.BLUE)], seed=30
+    )
+    settlement = prepare_road_cut(game, close_loop=close_loop)
+    rust = catan_rs.RustGame.from_python_game(game, seed=30)
+    assert ("BUILD_SETTLEMENT", 2) in rust.legal_actions()
+    game.execute(settlement)
+    rust.step("BUILD_SETTLEMENT", 2)
+
+    # In a loop, both roads ending at the new settlement still count.
+    py, rs = _py_summary(game), rust.summary()
+    assert rs["road_len"] == py["road_len"] == (expected_length, 2)
+    assert rs["longest_road_holder"] == py["longest_road_holder"] == holder
+    assert rs["visible_vp"] == py["visible_vp"]
+    assert rs["actual_vp"] == py["actual_vp"]
+
+
+@pytest.mark.parametrize(
+    "seeds, primary, opponent",
+    [
+        pytest.param(range(100, 115), ColonistPlannerPlayer, ValueFunctionPlayer, id="planner"),
+        # Longer, less selective games exercise unusual road cuts, including seed 1071.
+        pytest.param(range(1000, 1100), WeightedRandomPlayer, RandomPlayer, id="random"),
+    ],
+)
+def test_rust_engine_exact_rule_parity_across_full_colonist_games(seeds, primary, opponent):
+    """Compare legal actions and state after every move through the winning turn."""
     total_transitions = 0
     seen_action_types = set()
 
-    for seed in range(100, 115):
-        random.seed(seed)
-        p0 = ColonistPlannerPlayer(Color.RED)
-        p1 = ValueFunctionPlayer(Color.BLUE) if seed % 2 == 0 else ColonistPlannerPlayer(Color.BLUE)
+    for seed in seeds:
+        p0 = primary(Color.RED)
+        p1 = (opponent if seed % 2 == 0 else primary)(Color.BLUE)
         game = create_colonist_1v1_game([p0, p1], seed=seed)
         c0, c1 = game.state.colors
         c2i = {c0: 0, c1: 1}
 
-        # Sync initial game once, then step Rust in lockstep through the ENTIRE game!
+        # Sync once so drift cannot be hidden by copying Python state between turns.
         rg = catan_rs.RustGame.from_python_game(game, seed=seed)
 
-        while game.winning_color() is None and total_transitions < 8000:
-            # 1. Exact legal-action set parity (allowing only upstream board.py's known
-            #    quirk of permitting road expansion past an enemy settlement on a 1-road tip).
-            py_legal = {
-                _py_action_to_canonical(a, c2i) for a in game.playable_actions
-            }
+        while game.winning_color() is None:
+            assert len(game.state.action_records) < 8000, f"Game stalled at seed={seed}"
+            py_legal = {_py_action_to_canonical(a, c2i) for a in game.playable_actions}
             rs_legal = set(rg.legal_actions())
-            assert not (rs_legal - py_legal), (
-                f"Rust generated illegal action(s) at seed={seed}, turn={game.state.num_turns}: "
-                f"{rs_legal - py_legal}"
+            assert rs_legal == py_legal, (
+                f"Legal actions differ at seed={seed}, turn={game.state.num_turns}: "
+                f"Rust only={rs_legal - py_legal}, Python only={py_legal - rs_legal}"
             )
-            cur_color = game.state.current_color()
-            for extra_kind, extra_val in py_legal - rs_legal:
-                assert extra_kind == "BUILD_ROAD", (
-                    f"Unexpected missing action in Rust at seed={seed}, turn={game.state.num_turns}: "
-                    f"{(extra_kind, extra_val)}"
-                )
-                u, v = extra_val
-                bu = game.state.board.buildings.get(u)
-                bv = game.state.board.buildings.get(v)
-                assert (bu is not None and bu[0] != cur_color) or (
-                    bv is not None and bv[0] != cur_color
-                ), f"Missing valid road {(u, v)} in Rust (neither endpoint blocked by enemy)"
 
-            # 2. Exact balanced-dice 7-probability parity!
             rs_sum = rg.summary()
             py_p7_0 = _public_seven_probability(game, c0)
             py_p7_1 = _public_seven_probability(game, c1)
             assert rs_sum["p7_p0"] == pytest.approx(py_p7_0, abs=1e-5)
             assert rs_sum["p7_p1"] == pytest.approx(py_p7_1, abs=1e-5)
 
-            # 3. Execute one tick in Python, then replay the exact same action+outcome in Rust!
+            # Replay the same chance outcomes in both engines.
             before_len = len(game.state.action_records)
             game.play_tick()
             assert len(game.state.action_records) == before_len + 1
@@ -158,23 +171,8 @@ def test_rust_engine_exact_rule_parity_across_full_colonist_games():
                 forced_rob=forced_rob,
             )
 
-            # 4. Exact post-transition state parity!
             py_s = _py_summary(game)
             rs_s = rg.summary()
-            # Upstream `board.py` has a known bug in `build_settlement` when a settlement
-            # plows an enemy road: it sets `road_color = max(road_lengths)` without checking
-            # `>= 5`, awarding Longest Road (+2 VP) for <5 roads. Rust enforces the official
-            # `>= 5` Catan rule; if upstream triggers this bug, verify Rust stayed legal and
-            # stop replaying this corrupted upstream trajectory.
-            if (
-                kind == "BUILD_SETTLEMENT"
-                and py_s["longest_road_holder"] is not None
-                and max(py_s["road_len"]) < 5
-            ):
-                assert rs_s["longest_road_holder"] is None
-                assert rs_s["road_len"] == py_s["road_len"]
-                break
-
             for field in py_s:
                 assert rs_s[field] == py_s[field], (
                     f"State mismatch on {field!r} at seed={seed}, turn={game.state.num_turns}, "
@@ -325,7 +323,7 @@ def test_rust_nnue_cli_player_completes_game_and_is_hidden_info_invariant():
     winner = game.play()
     assert winner is not None
 
-    # Adversarial hidden-info scrambling must give 0.00e+00 diff in all 96 NNUE features AND RN decision!
+    # Hidden opponent information must leave all NNUE features and the move unchanged.
     p0 = RustNnuePlannerPlayer(Color.RED)
     p1 = ValueFunctionPlayer(Color.BLUE)
     g = create_colonist_1v1_game([p0, p1], seed=506)
