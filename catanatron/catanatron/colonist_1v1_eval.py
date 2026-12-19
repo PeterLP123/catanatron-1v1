@@ -183,6 +183,77 @@ def checkpoint_path_from_agent(agent_spec: str) -> Optional[Path]:
     return Path(path)
 
 
+def _display_weight_path(path: Path) -> str:
+    try:
+        return os.fspath(path.resolve().relative_to(Path.cwd().resolve()))
+    except ValueError:
+        return path.name
+
+
+def rust_planner_weight_paths(agent_spec: str) -> Optional[dict[str, Path]]:
+    """Resolve bundled or explicit weight/param files for `RN` and `RS` CLI specs."""
+    parts = agent_spec.split(":")
+    code = parts[0]
+    args = parts[1:]
+    if code not in {"RN", "RS"}:
+        return None
+
+    from catanatron.players.rust_planner import (
+        DEFAULT_HYBRID_SPSA_PARAMS_PATH,
+        DEFAULT_MID_NNUE_PATH,
+        DEFAULT_OPEN_NNUE_PATH,
+        DEFAULT_SPSA_PARAMS_PATH,
+        FAST_MID_NNUE_PATH,
+        FAST_OPEN_NNUE_PATH,
+    )
+
+    def _is_default(val: Optional[str]) -> bool:
+        return val in (None, "", "None", "none", "default")
+
+    if code == "RN":
+        mid_arg = args[0] if len(args) > 0 else None
+        open_arg = args[1] if len(args) > 1 else None
+        params_arg = args[6] if len(args) > 6 else None
+
+        if _is_default(mid_arg):
+            mid_path = DEFAULT_MID_NNUE_PATH
+        elif str(mid_arg).lower() == "fast":
+            mid_path = FAST_MID_NNUE_PATH
+        else:
+            mid_path = Path(str(mid_arg))
+
+        if _is_default(open_arg):
+            open_path = DEFAULT_OPEN_NNUE_PATH
+        elif str(open_arg).lower() == "fast":
+            open_path = FAST_OPEN_NNUE_PATH
+        else:
+            open_path = Path(str(open_arg))
+
+        params_path = (
+            DEFAULT_HYBRID_SPSA_PARAMS_PATH
+            if _is_default(params_arg)
+            else Path(str(params_arg))
+        )
+        return {
+            "mid_nnue": mid_path,
+            "open_nnue": open_path,
+            "spsa_params": params_path,
+        }
+
+    params_arg = args[0] if len(args) > 0 else None
+    open_model_arg = args[1] if len(args) > 1 else None
+    resolved: dict[str, Path] = {
+        "spsa_params": (
+            DEFAULT_SPSA_PARAMS_PATH
+            if _is_default(params_arg)
+            else Path(str(params_arg))
+        )
+    }
+    if open_model_arg not in (None, "", "None", "none"):
+        resolved["opening_model"] = Path(str(open_model_arg))
+    return resolved
+
+
 def wilson_score_interval(
     wins: int,
     n: int,
@@ -1078,6 +1149,44 @@ def build_eval_meta(
     extra: Optional[dict[str, Any]] = None,
 ) -> dict[str, Any]:
     checkpoint_path = checkpoint_path or checkpoint_path_from_agent(agent_spec)
+    file_sha256 = sha256_file(checkpoint_path)
+    weight_files: Optional[dict[str, dict[str, Optional[str]]]] = None
+    if checkpoint_path is None:
+        rust_weights = rust_planner_weight_paths(agent_spec)
+        if rust_weights:
+            hashes = {role: sha256_file(path) for role, path in rust_weights.items()}
+            if all(hashes.values()):
+                primary = rust_weights.get("mid_nnue") or rust_weights.get(
+                    "spsa_params"
+                )
+                checkpoint_path = primary
+                weight_files = {
+                    role: {
+                        "path": _display_weight_path(path),
+                        "sha256": hashes[role],
+                    }
+                    for role, path in rust_weights.items()
+                }
+                file_sha256 = hashlib.sha256(
+                    json.dumps(hashes, sort_keys=True, separators=(",", ":")).encode(
+                        "utf-8"
+                    )
+                ).hexdigest()
+
+    model_info: dict[str, Any] = {
+        "agent_spec": agent_spec,
+        "checkpoint_path": (
+            _display_weight_path(checkpoint_path)
+            if weight_files is not None and checkpoint_path is not None
+            else (os.fspath(checkpoint_path) if checkpoint_path else None)
+        ),
+        "checkpoint_label": checkpoint_label,
+        "training_timesteps": training_timesteps,
+        "file_sha256": file_sha256,
+    }
+    if weight_files is not None:
+        model_info["weight_files"] = weight_files
+
     meta: dict[str, Any] = {
         "created_at": utc_now_iso(),
         "eval_kind": eval_kind,
@@ -1097,13 +1206,7 @@ def build_eval_meta(
             "seed_round": seed_round,
             "gate_mode": gate_mode,
         },
-        "model": {
-            "agent_spec": agent_spec,
-            "checkpoint_path": os.fspath(checkpoint_path) if checkpoint_path else None,
-            "checkpoint_label": checkpoint_label,
-            "training_timesteps": training_timesteps,
-            "file_sha256": sha256_file(checkpoint_path),
-        },
+        "model": model_info,
     }
     if extra:
         meta.update(extra)

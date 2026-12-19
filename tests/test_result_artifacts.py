@@ -200,3 +200,60 @@ def test_publish_rejects_protocol_coverage_or_gate_mode_drift(tmp_path):
     mode_drift.write_json(source)
     with pytest.raises(ValueError, match="gate mode disagrees"):
         publish_compact_result(source, tmp_path / "mode-out.json")
+
+
+def test_build_eval_meta_records_rust_planner_weight_provenance(tmp_path):
+    from catanatron.colonist_1v1_eval import build_eval_meta, get_eval_protocol
+
+    proto = get_eval_protocol("fast", num_games=2)
+    rn_meta = build_eval_meta(
+        agent_spec="RN",
+        protocol=proto,
+        eval_kind="final",
+        seed_suite="final",
+        seed_round=33,
+        gate_mode="lower_bound",
+    )
+    fast_meta = build_eval_meta(
+        agent_spec="RN:fast:fast",
+        protocol=proto,
+        eval_kind="final",
+        seed_suite="final",
+        seed_round=33,
+        gate_mode="lower_bound",
+    )
+    rs_meta = build_eval_meta(
+        agent_spec="RS",
+        protocol=proto,
+        eval_kind="final",
+        seed_suite="final",
+        seed_round=33,
+        gate_mode="lower_bound",
+    )
+
+    assert len(rn_meta["model"]["file_sha256"]) == 64
+    assert len(fast_meta["model"]["file_sha256"]) == 64
+    assert len(rs_meta["model"]["file_sha256"]) == 64
+    assert rn_meta["model"]["file_sha256"] != fast_meta["model"]["file_sha256"]
+    assert set(rn_meta["model"]["weight_files"]) == {
+        "mid_nnue",
+        "open_nnue",
+        "spsa_params",
+    }
+    assert set(rs_meta["model"]["weight_files"]) == {"spsa_params"}
+
+    report = _report(tmp_path, passed=True)
+    report.agent = "RN"
+    report.matchups[0].agent_code = "RN"
+    report.meta["model"] = rn_meta["model"]
+    source = tmp_path / "rn-report.json"
+    report.write_json(source)
+    output = publish_compact_result(source, tmp_path / "rn-tracked.json")
+    payload = json.loads(output.read_text(encoding="utf-8"))
+    assert payload["status"] == "accepted"
+    assert payload["model"]["file_sha256"] == rn_meta["model"]["file_sha256"]
+    assert set(payload["model"]["weight_files"]) == {
+        "mid_nnue",
+        "open_nnue",
+        "spsa_params",
+    }

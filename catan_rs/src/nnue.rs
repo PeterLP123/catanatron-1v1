@@ -1910,10 +1910,15 @@ pub fn collect_hybrid_top_k_plans(
         candidates.push((score, first, end_st, is_stoch));
     };
 
-    let mut base_end = *state;
-    apply_action(&mut base_end, Action::EndTurn, &mut dummy_rng);
-    let base_end_v = eval.eval_leaf(&base_end, p, true, cached_p7);
-    push_cand(base_end_v, Action::EndTurn, base_end, false);
+    let base_frontier_v = if !state.is_road_building {
+        let mut base_end = *state;
+        apply_action(&mut base_end, Action::EndTurn, &mut dummy_rng);
+        let base_end_v = eval.eval_leaf(&base_end, p, true, cached_p7);
+        push_cand(base_end_v, Action::EndTurn, base_end, false);
+        base_end_v
+    } else {
+        eval.eval_leaf(state, p, false, cached_p7)
+    };
 
     for &a in &actions {
         match a {
@@ -1962,7 +1967,7 @@ pub fn collect_hybrid_top_k_plans(
     visited.insert(turn_transposition_key(state, p));
     let mut frontier: Vec<(f32, Option<Action>, ColonistState, u8)> =
         Vec::with_capacity(beam_width * 4);
-    frontier.push((base_end_v, None, *state, 0u8));
+    frontier.push((base_frontier_v, None, *state, 0u8));
     let mut next_frontier: Vec<(f32, Option<Action>, ColonistState, u8)> =
         Vec::with_capacity(beam_width * 8);
     let mut sub_actions = Vec::with_capacity(64);
@@ -2042,6 +2047,20 @@ pub fn collect_hybrid_top_k_plans(
         next_frontier.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap());
         next_frontier.truncate(beam_width);
         std::mem::swap(&mut frontier, &mut next_frontier);
+    }
+
+    drop(push_cand);
+    if candidates.is_empty() {
+        for &a in &actions {
+            let mut nxt = *state;
+            apply_action(&mut nxt, a, &mut dummy_rng);
+            let v = if nxt.winner as usize == p || nxt.actual_vp[p] >= nxt.vps_to_win {
+                TERMINAL_WIN_SCORE
+            } else {
+                eval.eval_leaf(&nxt, p, false, cached_p7)
+            };
+            candidates.push((v, a, nxt, false));
+        }
     }
 
     candidates.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap());
@@ -2237,6 +2256,26 @@ pub fn choose_hybrid_action(
             best_a
         }
         Prompt::PlayTurn => {
+            if state.is_road_building && !state.has_rolled[p] {
+                let cached_p7 = Some(state.dice.seven_probability(opp) as f32);
+                let mut best_a = actions[0];
+                let mut best_v = f32::NEG_INFINITY;
+                let mut dummy_rng = FastRng::new(1);
+                for &a in &actions {
+                    let mut nxt = *state;
+                    apply_action(&mut nxt, a, &mut dummy_rng);
+                    let v = if nxt.winner as usize == p || nxt.actual_vp[p] >= nxt.vps_to_win {
+                        TERMINAL_WIN_SCORE
+                    } else {
+                        eval.eval_leaf(&nxt, p, false, cached_p7)
+                    };
+                    if v > best_v {
+                        best_v = v;
+                        best_a = a;
+                    }
+                }
+                return best_a;
+            }
             if !state.has_rolled[p] {
                 if actions.contains(&Action::PlayKnight) {
                     let cached_p7 = Some(state.dice.seven_probability(opp) as f32);
@@ -2271,7 +2310,7 @@ pub fn choose_hybrid_action(
                 return Action::Roll;
             }
             let cands = collect_hybrid_top_k_plans(state, beam_width, max_depth, eval, 1);
-            cands.first().map(|c| c.1).unwrap_or(Action::EndTurn)
+            cands.first().map(|c| c.1).unwrap_or(actions[0])
         }
     }
 }
@@ -2389,6 +2428,7 @@ pub fn choose_hybrid_expectimax_action(
     exp_blend: f32,
 ) -> Action {
     if state.prompt != Prompt::PlayTurn
+        || state.is_road_building
         || !state.has_rolled[state.current_player as usize]
         || top_k <= 1
     {
@@ -2475,6 +2515,7 @@ pub fn collect_one_selfplay_game(
                 choose_hybrid_action(&st, beam_width, max_depth, eval)
             }
         } else if st.prompt == Prompt::PlayTurn
+            && !st.is_road_building
             && st.has_rolled[p]
             && (exp_rng.next_f64() as f32) < mid_eps
         {

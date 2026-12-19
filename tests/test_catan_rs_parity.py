@@ -367,3 +367,46 @@ def test_rust_nnue_cli_player_completes_game_and_is_hidden_info_invariant():
     red_idx = g0.state.colors.index(Color.RED)
     assert r0.extract_nnue_features(red_idx, True) == r1.extract_nnue_features(red_idx, True)
     assert p0.decide(g0, list(g0.playable_actions)) == p0.decide(g1, list(g1.playable_actions))
+
+
+@pytest.mark.parametrize("pre_roll", [False, True])
+@pytest.mark.parametrize("spec", ["RN", "RN:fast:fast", "RS"])
+def test_rust_planners_choose_legal_free_roads_during_road_building(spec, pre_roll):
+    from catanatron.cli.cli_players import parse_cli_string
+    from catanatron.models.actions import generate_playable_actions
+    from catanatron.models.enums import Action, ActionType
+
+    players = parse_cli_string(f"{spec},F")
+    agent = players[0]
+    g = create_colonist_1v1_game(players, seed=507)
+    while g.winning_color() is None:
+        if (
+            not g.state.is_initial_build_phase
+            and g.state.current_color() == agent.color
+            and g.state.current_prompt == ActionPrompt.PLAY_TURN
+        ):
+            has_rolled = g.state.player_state[
+                f"{player_key(g.state, agent.color)}_HAS_ROLLED"
+            ]
+            if (not pre_roll and has_rolled) or (pre_roll and not has_rolled):
+                break
+        g.play_tick()
+
+    key = player_key(g.state, agent.color)
+    g.state.player_state[f"{key}_ROAD_BUILDING_IN_HAND"] = 1
+    g.state.player_state[f"{key}_ROAD_BUILDING_OWNED_AT_START"] = True
+    g.state.player_state[f"{key}_HAS_PLAYED_DEVELOPMENT_CARD_IN_TURN"] = False
+    g.playable_actions = generate_playable_actions(g.state)
+    play_rb = Action(agent.color, ActionType.PLAY_ROAD_BUILDING, None)
+    assert play_rb in g.playable_actions
+    g.execute(play_rb)
+
+    # Both free-road decisions must return legal BUILD_ROAD moves (never END_TURN or ROLL).
+    for _ in range(2):
+        assert g.state.is_road_building
+        assert all(a.action_type == ActionType.BUILD_ROAD for a in g.playable_actions)
+        chosen = agent.decide(g, list(g.playable_actions))
+        assert chosen in g.playable_actions
+        assert chosen.action_type == ActionType.BUILD_ROAD
+        g.execute(chosen)
+    assert not g.state.is_road_building
