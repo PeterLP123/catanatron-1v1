@@ -24,8 +24,10 @@ The upstream React UI, Flask API, database replay service, experimental package,
 
 ## Performance highlights
 
-These results predate the [road scoring and seed fixes](docs/RULES.md#replaying-an-experiment).
-For a fresh comparison, run both agents on the same engine revision and paired seeds.
+Historical rows below (Runs 22–80) predate the [road scoring and seed fixes](docs/RULES.md#replaying-an-experiment).
+Post-fix verification on commit `907c74a` (after road scoring, deterministic seeding, and Rust Road Building legality fixes) is published under [`docs/results/`](docs/results/README.md):
+- **`RN` (`BA-Ens5`, [`81-rn-v4-ba-ens5-postfix-final.json`](docs/results/81-rn-v4-ba-ens5-postfix-final.json)):** locked `final` r33 **`100/100`** vs `R/W/VP`, **`98/100` (`98.0%`, `+8.63` VP, `4/4` Wilson LB gates)** vs `F`, **`20/20` (`+8.55` VP)** vs `AB:2`, **`20/20` (`+11.90` VP)** vs `M:200`; paired `dev` r104 (`n=200`): **`159/200` (`79.5%`, `+4.70` VP)** vs `P`, **`136/200` (`68.0%`, `+2.34` VP)** vs Run 73 `RN` v2, **`103/200` (`51.5%`, `+0.36` VP)** vs `RN:fast:fast`.
+- **`RN:fast:fast` ([`81-rn-v4-fast-postfix-final.json`](docs/results/81-rn-v4-fast-postfix-final.json)):** locked `final` r33 **`100/100`** vs `R/W/VP`, **`99/100` (`99.0%`, `+8.44` VP, `4/4` Wilson LB gates)** vs `F`; paired `dev` r104 (`n=200`): **`148/200` (`74.0%`, `+3.93` VP)** vs `P`.
 
 All evaluations use the Colonist 1v1 preset (15 VP, balanced dice, friendly robber, discard limit 9) and enforce the repository's **hidden-information boundary** (zero access to opponent hand composition, hidden dev cards, hidden VPs, opponent 7-discard identities, or dev-deck order).
 

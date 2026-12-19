@@ -117,6 +117,22 @@ Published corrected evidence:
   200/200` each, `F = 144/200 = 72.0%`, 95% CI `[65.4%, 77.8%]`, `+3.14` VP, seats
   `70%/74%`, weighted score `0.839`), shut out `M:200` `20/20` (`+11.60` VP), beat `AB:2`
   `14/20` (`70.0%`, `+2.55` VP), and beat Run 67 `109/200` (`54.5%`, `+1.06` VP).
+- [`81-rn-v4-ba-ens5-postfix-final.json`](81-rn-v4-ba-ens5-postfix-final.json): **accepted**
+  post-fix (`907c74a`, after cut longest-road scoring, deterministic seeding, and Rust
+  Road Building legality fixes) locked `final` round 33 benchmark for `RN` (224-feature
+  SIMD Rust SWA Born-Again 5-net NNUE + Adam-SPSA v2 + `Beam 24×6`, weight bundle SHA
+  `4bed7a7697d3`). Passed all 4/4 strict Wilson lower-bound gates (`R/W/VP = 100/100` each,
+  `F = 98/100 = 98.0%`, 95% CI `[93.0%, 99.4%]`, `+8.63` VP, seats `100%/96%`, weighted
+  score `0.968`), swept `AB:2` `20/20` (`+8.55` VP) and `M:200` `20/20` (`+11.90` VP), and
+  in paired post-fix `dev` round 104 (`n=200` mirrored) beat `P` `159/200` (`79.5%`, `+4.70`
+  VP), Run 73 `RN` v2 `136/200` (`68.0%`, `+2.34` VP), and `RN:fast:fast` `103/200` (`51.5%`,
+  `+0.36` VP).
+- [`81-rn-v4-fast-postfix-final.json`](81-rn-v4-fast-postfix-final.json): **accepted**
+  post-fix (`907c74a`) locked `final` round 33 benchmark for `RN:fast:fast` (224-feature
+  single distilled `512×192` + `384×128` NNUE, 7× faster, weight bundle SHA `c0d53fe00399`).
+  Passed all 4/4 strict Wilson lower-bound gates (`R/W/VP = 100/100` each, `F = 99/100 =
+  99.0%`, 95% CI `[94.6%, 99.8%]`, `+8.44` VP, seats `100%/98%`, weighted score `0.975`)
+  and beat `P` `148/200` (`74.0%`, `+3.93` VP) in paired post-fix `dev` round 104.
 
 Pre-2026-07-12 reports remain provisional and must be re-evaluated; do not
 hand-author JSON here to preserve a legacy number.

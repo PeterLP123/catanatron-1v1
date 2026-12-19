@@ -840,6 +840,23 @@ Runs `74–80` (RunPod GPU+CPU RL scale-up, `$22.80` total compute) drove a **`+
       - **`M:200` (`n=20`):** **`20/20` (`100.0%`, `+11.45` VP, `70.3` turns, `100%/100%` seats)**
   - **Verdict:** **New all-time overall champion (`RN` v4 `BA-Ens5`, `~2,222–2,265 Elo` transitive / `2,244 Elo` consensus; `+830 Elo` vs prior champ Run 55 `N:`, `+298 Elo` vs `P` V2, `+123 Elo` vs Run 73 `RN` v2)**, with compact `.json.gz` bundled weights (`8.2 MB` total) and `RN:fast:fast` (`3.11 ms/decision`, `1.1 MB` total) for ultra-fast play.
 
+Run `81` (**Post-Fix Engine Verification on commit `907c74a`**) re-benchmarked both bundled `RN` v4 variants after PR #6's cut longest-road scoring and deterministic seeding fixes, plus two newly added fixes: (1) guarding `state.is_road_building` in `catan_rs/src/nnue.rs` and `catan_rs/src/planner.rs` (preventing an illegal `END_TURN` choice during free Road Building placements that PR #6's strict move matcher surfaced), and (2) recording cryptographic weight-bundle provenance (`file_sha256` + `weight_files`) for `RN`/`RS` in `colonist_1v1_eval.py` so Rust NNUE reports publish natively via `colonist_1v1_publish_result.py`:
+- **Locked `final` round 33 (`n=100` per baseline, Wilson lower-bound gates; published under `docs/results/`):**
+  - **`RN` (`BA-Ens5`, weight bundle SHA `4bed7a7697d3`, [`docs/results/81-rn-v4-ba-ens5-postfix-final.json`](results/81-rn-v4-ba-ens5-postfix-final.json)):**
+    - `R / W / VP`: **`100/100` each (`100.0%`, `+12.83 / +12.47 / +12.66` VP)** — PASS (Wilson LB `96.3%`)
+    - `F`: **`98/100` (`98.0%`, CI `[93.0%, 99.4%]`, `+8.63` VP, seats `100%/96%`, `70.9` turns, `0.968` weighted, `4/4` strict Wilson LB gates PASS)**
+    - `AB:2` (`n=20`): **`20/20` (`100.0%`, CI `[83.9%, 100.0%]`, `+8.55` VP, seats `100%/100%`)**
+    - `M:200` (`n=20`): **`20/20` (`100.0%`, CI `[83.9%, 100.0%]`, `+11.90` VP, seats `100%/100%`)**
+  - **`RN:fast:fast` (distilled `512×192`, weight bundle SHA `c0d53fe00399`, [`docs/results/81-rn-v4-fast-postfix-final.json`](results/81-rn-v4-fast-postfix-final.json)):**
+    - `R / W / VP`: **`100/100` each (`100.0%`, `+12.75 / +12.69 / +12.58` VP)** — PASS (Wilson LB `96.3%`)
+    - `F`: **`99/100` (`99.0%`, CI `[94.6%, 99.8%]`, `+8.44` VP, seats `100%/98%`, `72.5` turns, `0.975` weighted, `4/4` strict Wilson LB gates PASS)**
+- **Paired post-fix head-to-head on `dev` round 104 (`n=200` mirrored each, `runs/81-post-fix-eval/`):**
+  - **`RN` vs Python `P` V2:** **`159/200` (`79.5%`, CI `[73.4%, 84.5%]`, `+4.70` VP, seats `81%/78%`, `+235.5 Elo`)**
+  - **`RN:fast:fast` vs Python `P` V2:** **`148/200` (`74.0%`, CI `[67.5%, 79.6%]`, `+3.93` VP, seats `80%/68%`, `+181.7 Elo`)**
+  - **`RN` vs Run 73 `RN` v2:** **`136/200` (`68.0%`, CI `[61.2%, 74.1%]`, `+2.34` VP, seats `70%/66%`, `+130.9 Elo`)**
+  - **`RN` vs `RN:fast:fast`:** **`103/200` (`51.5%`, CI `[44.6%, 58.3%]`, `+0.36` VP, seats `54%/49%`, `+10.4 Elo`)**
+- **Verdict:** Post-fix engine parity and Road Building legality fixes fully preserve `RN` v4's dominance (`98–99%` vs `F`, `20/20` vs `AB:2` and `M:200`, `+131 Elo` over Run 73 `RN` v2, and `+236 Elo` over `P` V2 on paired post-fix seeds) with both `RN` and `RN:fast:fast` now published as validated compact artifacts under `docs/results/`.
+
 ## Record a corrected result
 
 ```bash
