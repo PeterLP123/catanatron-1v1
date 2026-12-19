@@ -10,6 +10,7 @@ Combines:
 from __future__ import annotations
 
 import functools
+import gzip
 import json
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -21,8 +22,11 @@ if TYPE_CHECKING:
     from catanatron.models.enums import Action
 
 DEFAULT_SPSA_PARAMS_PATH = Path(__file__).with_name("spsa_leaf_params_v1.json")
-DEFAULT_MID_NNUE_PATH = Path(__file__).with_name("nnue_mid_v2_ens5.json")
-DEFAULT_OPEN_NNUE_PATH = Path(__file__).with_name("nnue_open_v2_ens5.json")
+DEFAULT_HYBRID_SPSA_PARAMS_PATH = Path(__file__).with_name("spsa_leaf_params_v2_hybrid.json")
+DEFAULT_MID_NNUE_PATH = Path(__file__).with_name("nnue_mid_v4_ba_ens5.json.gz")
+DEFAULT_OPEN_NNUE_PATH = Path(__file__).with_name("nnue_open_v4_ba_ens5.json.gz")
+FAST_MID_NNUE_PATH = Path(__file__).with_name("nnue_mid_v4_fast.json.gz")
+FAST_OPEN_NNUE_PATH = Path(__file__).with_name("nnue_open_v4_fast.json.gz")
 
 
 def _require_rust_extension(code: str) -> None:
@@ -39,6 +43,10 @@ def _require_rust_extension(code: str) -> None:
 def _build_rust_nnue(cfg: dict):
     import catan_rs
 
+    act = cfg.get("activation", 0)
+    if isinstance(act, str):
+        act = 1 if act.lower() == "screlu" else 0
+    b3_phases = [float(x) for x in cfg["b3_phases"]] if cfg.get("b3_phases") else None
     return catan_rs.RustNnue(
         int(cfg["h1"]),
         int(cfg["h2"]),
@@ -47,16 +55,23 @@ def _build_rust_nnue(cfg: dict):
         [float(x) for x in cfg["w2"]],
         [float(x) for x in cfg["b2"]],
         [float(x) for x in cfg["w3"]],
-        float(cfg["b3"]),
+        float(cfg.get("b3", 0.0)),
         [float(x) for x in cfg["w_skip"]] if cfg.get("w_skip") else None,
+        int(act),
+        b3_phases,
     )
 
 
-@functools.lru_cache(maxsize=8)
+@functools.lru_cache(maxsize=12)
 def _load_rust_nnue(path: str):
     import catan_rs
 
-    payload = json.loads(Path(path).expanduser().resolve().read_text(encoding="utf-8"))
+    p = Path(path).expanduser().resolve()
+    if p.suffix == ".gz":
+        with gzip.open(p, "rt", encoding="utf-8") as f:
+            payload = json.load(f)
+    else:
+        payload = json.loads(p.read_text(encoding="utf-8"))
     if isinstance(payload, dict) and "models" in payload:
         return catan_rs.RustNnueEnsemble([_build_rust_nnue(m) for m in payload["models"]])
     return _build_rust_nnue(payload)
@@ -151,8 +166,12 @@ class RustSpsaPlannerPlayer(Player):
 class RustNnuePlannerPlayer(Player):
     """CLI code `RN`: 100% Rust-native Stockfish-style NNUE Ensemble + SPSA hybrid beam planner.
 
-    Defaults to Run 73 Gen-3 132-feature 5-model Midgame NNUE Ensemble and 5-model
-    Antisymmetric Opening NNUE Ensemble blended with the SPSA prior inside `catan_rs`.
+    Defaults to Run 80 Gen-11 224-feature 5-model SWA Born-Again Midgame NNUE Ensemble and
+    5-model Antisymmetric Opening NNUE Ensemble (distilled from a 10-model Super-Teacher on
+    8.04M self-play positions + 430k opening games), paired with Adam-SPSA residual v2 weights,
+    opening initial-road minimax (`eval_opening_roads=True`), EndTurn-consistent Knight/Monopoly
+    evaluation (`tactical_endturn_fix=True`), and `Beam 24x6`.
+    Pass `RN:fast:fast` for the single-net `512x192` + `384x128` distilled model.
     Strictly hidden-information safe.
     """
 
@@ -161,19 +180,23 @@ class RustNnuePlannerPlayer(Player):
         color: Color,
         mid_nnue_path: str | None = None,
         open_nnue_path: str | None = None,
-        nnue_weight: float = 18.0,
-        open_nnue_weight: float = 20.0,
-        beam_width: int = 12,
-        max_depth: int = 4,
+        nnue_weight: float = 26.6163,
+        open_nnue_weight: float = 22.0,
+        beam_width: int = 24,
+        max_depth: int = 6,
         params_path: str | None = None,
-        spsa_weight: float = 1.0,
-        open_spsa_weight: float = 0.5,
+        spsa_weight: float = 0.7375,
+        open_spsa_weight: float = 0.0,
+        steal_bonus: float = 1.3384,
+        preroll_knight_thresh: float = 0.7552,
+        eval_opening_roads: bool = True,
+        tactical_endturn_fix: bool = True,
     ) -> None:
         super().__init__(color)
         _require_rust_extension("RN")
 
         resolved_params = (
-            str(DEFAULT_SPSA_PARAMS_PATH)
+            str(DEFAULT_HYBRID_SPSA_PARAMS_PATH)
             if params_path in (None, "", "None", "none", "default")
             else str(params_path)
         )
@@ -181,16 +204,20 @@ class RustNnuePlannerPlayer(Player):
         self._mid_params_list = list(self.mid_params)
         self._open_params_list = list(self.open_params)
 
-        resolved_mid = (
-            str(DEFAULT_MID_NNUE_PATH)
-            if mid_nnue_path in (None, "", "None", "none", "default")
-            else str(mid_nnue_path)
-        )
-        resolved_open = (
-            str(DEFAULT_OPEN_NNUE_PATH)
-            if open_nnue_path in (None, "", "None", "none", "default")
-            else str(open_nnue_path)
-        )
+        if mid_nnue_path in (None, "", "None", "none", "default"):
+            resolved_mid = str(DEFAULT_MID_NNUE_PATH)
+        elif str(mid_nnue_path).lower() == "fast":
+            resolved_mid = str(FAST_MID_NNUE_PATH)
+        else:
+            resolved_mid = str(mid_nnue_path)
+
+        if open_nnue_path in (None, "", "None", "none", "default"):
+            resolved_open = str(DEFAULT_OPEN_NNUE_PATH)
+        elif str(open_nnue_path).lower() == "fast":
+            resolved_open = str(FAST_OPEN_NNUE_PATH)
+        else:
+            resolved_open = str(open_nnue_path)
+
         self.mid_nnue_path = resolved_mid
         self.open_nnue_path = resolved_open
         self._mid_nnue = _load_rust_nnue(resolved_mid)
@@ -201,6 +228,29 @@ class RustNnuePlannerPlayer(Player):
         self.open_nnue_weight = float(open_nnue_weight)
         self.beam_width = max(1, int(beam_width))
         self.max_depth = max(1, int(max_depth))
+        self.steal_bonus = float(steal_bonus)
+        self.preroll_knight_thresh = float(preroll_knight_thresh)
+        self.eval_opening_roads = (
+            str(eval_opening_roads).lower() not in ("0", "false", "no")
+            if isinstance(eval_opening_roads, str)
+            else bool(eval_opening_roads)
+        )
+        self.tactical_endturn_fix = (
+            str(tactical_endturn_fix).lower() not in ("0", "false", "no")
+            if isinstance(tactical_endturn_fix, str)
+            else bool(tactical_endturn_fix)
+        )
+
+    def __getstate__(self):
+        state = self.__dict__.copy()
+        state.pop("_mid_nnue", None)
+        state.pop("_open_nnue", None)
+        return state
+
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+        self._mid_nnue = _load_rust_nnue(self.mid_nnue_path)
+        self._open_nnue = _load_rust_nnue(self.open_nnue_path)
 
     def decide(self, game: "Game", playable_actions: list["Action"]) -> "Action":
         if len(playable_actions) <= 1:
@@ -222,5 +272,9 @@ class RustNnuePlannerPlayer(Player):
             open_nnue_weight=self.open_nnue_weight,
             beam_width=self.beam_width,
             max_depth=self.max_depth,
+            steal_bonus=self.steal_bonus,
+            preroll_knight_thresh=self.preroll_knight_thresh,
+            eval_opening_roads=self.eval_opening_roads,
+            tactical_endturn_fix=self.tactical_endturn_fix,
         )
         return _match_playable_action(playable_actions, kind, val, c2i)

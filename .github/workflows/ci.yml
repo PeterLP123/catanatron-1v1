@@ -26,7 +26,7 @@ jobs:
         run: |
           make test-installed PYTHON=python
           cd "$RUNNER_TEMP"
-          catanatron-play --colonist-1v1 --players=RN,RS --num=1 --seed=42
+          catanatron-play --colonist-1v1 --players=RN:fast:fast,RS --num=1 --seed=42
       - name: Lint
         run: make lint PYTHON=python
       - name: Test

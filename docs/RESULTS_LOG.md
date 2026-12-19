@@ -793,6 +793,53 @@ zero-copy **`RustNnueEnsemble`** multi-model inference:
     - **`M:200` (`n=20`):** **`20/20` (`100.0%`, `+11.60` VP, `71.6` turns)**
 - **Verdict:** **New all-time overall champion (`RN` v2 `Ens5`, `~2,125–2,145 Elo`)**, proven `+31.5 Elo` (`p = 4.3e-10`) over Run 72 `RN-v1` and `+217.3 Elo` over `P` V2 on 4,000-game Rust holdouts with `97.3%` (`292/300`, `98.0%` r30) locked `final` vs `F` and `20/20` sweeps of `AB:2` and `M:200` (while `RN-v1` remains bundled for `1.31 ms` ultra-fast play).
 
+Runs `74–80` (RunPod GPU+CPU RL scale-up, `$22.80` total compute) drove a **`+100 to +123 Elo`** breakthrough from `RN` v2 (`~2,141 Elo`) to **`RN` v4 (`~2,244 Elo`, `2,222–2,265 Elo`)** through explicit SIMD kernels, strictly hidden-info-safe feature expansion (`132 -> 176 -> 224` features, verified at `0.00e+00` adversarial diff in `tests/test_catan_rs_parity.py`), wide multi-task auxiliary-head networks, **Born-Again Self-Distillation (`Ens10 -> BA-Ens5`)**, **Last-4-Epoch Cosine SWA**, **Adam-SPSA residual co-optimization**, **opening initial-road minimax (`eval_opening_roads=True`)**, **`EndTurn`-consistent Knight/Monopoly evaluation (`tactical_endturn_fix=True`)**, and **`Beam 24×6`**:
+- **Run `74` (`Gen-5 Ens5`, 132f):** Scaled 132-feature self-play pool on RunPod; beat `RN` v2 by `+32.4 Elo` and Rust `P` V2 at **`79.00%` (`+230.2 Elo`, `~2,173 Elo`)**.
+- **Run `75` & `75b` (`Gen-6`, 176f v3 + AVX2/NEON SIMD):**
+  - Added explicit `AVX2+FMA` / `NEON` f32 SIMD dot-product kernels with 8-float padding (**2.64× faster** self-play, **4.1× more games/$**) and expanded to **176 strictly hidden-info-safe features** (+44 features: board scarcity/share, per-resource robber delta, top-2 city gains, balanced-dice exact next-roll EV, 0/1-road port proximity, continuous affordability distance, playable action-dev/monopoly EV, LR/LA lead & room).
+  - Controlled ablations proved `176f` vs `132f` = **`+14.0 Elo` midgame + `+4.2 Elo` opening**; `ReLU` beat `SCReLU` by **`+29 Elo`** (SCReLU overfit continuous standardized features); widening to `512×192` + multi-task aux heads (`won_lr, won_la, turns_left, final_vp`) + search-blended targets (`SB15/20`) jumped **`+11.4 Elo`** for a single net. KataGo ScoreLead fusion and zero-SPSA (`spsa_w=0`, `-139` to `-175 Elo`) were rejected.
+  - `Gen6-Ens5` beat Run 74 `Gen5-Ens5` **`2,048/4,000` (`51.20%`, `+8.3 Elo`, `431–383` sweeps, `~2,182 Elo`)**.
+- **Run `76` (`Gen-7 Ens7`, 176f, 3.96M pooled rows + 220k opening games):**
+  - Pooled multi-gen dataset (`3.96M` rows) with `512×256` + Aux (`+19.8 Elo` from Aux heads at `512×256`!) broke **2,200 Elo**:
+    - vs `Gen6-Ens5`: **`2,158/4,000` (`53.95%`, `+27.5 Elo`, `478–320` sweeps)** with `Beam 16×5`
+    - vs `RN` v2: **`2,324/4,000` (`58.10%`, `+56.8 Elo`, `592–268` sweeps)**
+    - vs Rust `P` V2: **`3,246/4,000` (`81.15%`, `+253.6 Elo`, `+4.73` VP, `1,307–61` sweeps -> `~2,206 Elo`)**
+  - `Gen7-Distill-Single` (`512×192`) tied `Gen7-Ens7` **`1,999/4,000` (`49.98%`)** at 7× faster speed.
+- **Run `77` (`Gen-8`, 224f v4 + `eval_opening_roads`):**
+  - Expanded to **224 strictly hidden-info-safe features** (+48 features: dice payout variance & max roll payout, best city OWS gain, 2-road expansion, open road tips, 1-road plow threats, port trade power, opponent Bayesian dev-card expectations & monopoly exposure, permanent vs fragile VP, 1-turn LR/LA capture flags, VP race tempo delta, robber blocking all wheat/ore & shared tile).
+  - Controlled ablations proved `224f` vs `176f` = **`+6.9 Elo`** + widening to `640×256` = **`+9.4 Elo`** (`+16.3 Elo` combined), Opening `224f 512×128` = **`+7.3 Elo`**, and **`eval_opening_roads=True`** (evaluating all 2–3 initial road directions on placement #4 via Opening NNUE) = **`+8.0 Elo`** (`1,023/2,000`, `74–51` sweeps, `p = 0.039`, 0% latency cost). 3-stage phase-gated output heads tied single-head (`-2.7 Elo` at `640×256`) and were rejected.
+  - Matched 4M-row Gen-7 on single-gen data (`2.28M` rows): **`3,250/4,000` (`81.25%`, `+254.7 Elo`)** vs `P` V2.
+- **Run `78` & `78b` (`Gen-9 BA-Ens5`, 4.56M pooled 224f rows + Born-Again Distillation + Tactical/SPSA Breakthroughs):**
+  - **Born-Again Self-Distillation (`Ens7 -> BA-Ens5`, `alpha=0.70`)** jumped **`+13.3 Elo` stronger AND 30% faster** than raw `Gen9-Ens7` (`+30.3 Elo` vs `+17.0 Elo` vs `Gen7-Single`) by eliminating Catan dice-outcome target noise.
+  - Untouched 4,000-game holdouts for `Gen9-BA-Ens5(B16×5)`: **`2,055/4,000` (`51.38%`, `+9.6 Elo`)** vs `Gen7-Ens7`, **`2,422/4,000` (`60.55%`, `+74.4 Elo`, `665–243` sweeps)** vs `RN` v2, and **`3,296/4,000` (`82.40%`, `+268.2 Elo`, `1,340–44` sweeps)** vs Rust `P` V2 (`~2,218 Elo`).
+  - **Exp `78b` Surgical Algorithmic & Search A/Bs (`n=4,000` mirrored each, three orthogonal wins = `+17 Elo`):**
+    - **`tactical_endturn_fix=True`** (fixed OOD `has_played_dev` feature collapse in post-roll Knight eval + 2-step greedy post-gain after Monopoly): **`2,042/4,000` (`51.05%`, `+7.3 Elo`, `135–93` sweeps, `p = 0.0054`)** on Fast-Single and confirmed **`2,034/4,000` (`50.85%`, `+5.9 Elo`, `125–91` sweeps, `p = 0.021`)** on full `Gen9-BA-Ens5` at **0% speed cost**!
+    - **`Beam 24×6` vs `16×5`:** **`1,017/2,000` (`50.85%`, `+5.9 Elo`, `32–15` sweeps, `p = 0.013`)** (`+9.4 Elo` total over `10×4`). (`opening_roads_p3` tested `+1.0 Elo` / +23% slower and was rejected.)
+    - **Adam-SPSA Residual Co-Optimization (`spsa_leaf_params_v2_hybrid.json`, 260 iters × 160g):** Co-evolved all 39 residual `LeafParams` + `(spsa_w=0.7375, nnue_w=26.6163, steal_bonus=1.3384, preroll_knight_thresh=0.7552)` specifically for the 224f NNUE; confirmed on untouched 4,000-game holdouts with full `Gen9-BA-Ens5` (`SPSA-Final` **`2,030/4,000 = 50.75%`, `+5.2 Elo`, `209–179` sweeps**; `SPSA-Polyak` **`2,027/4,000 = 50.68%`, `+4.7 Elo`, `200–173` sweeps**).
+- **Run `79` (`Gen-10 BA-Ens7`, 7.08M pooled 224f rows + GPU-Resident Streaming + SWA-4):**
+  - Pooled Gens 8–10 (`7,079,964` pure 224f rows + `389,998` opening games, streamed directly to GPU in `24.9s`) with non-regressing **Last-4-Epoch Cosine SWA** (`swa=True` on 5/7 teachers & 7/7 BA students), `SPSA-v2`, `tactical_endturn_fix=True`, and `Beam 24×6`:
+    - Fair 4,000-game holdout vs `Gen9-BA-Ens5`: **`2,088/4,000` (`52.20%`, `+15.3 Elo`, `+0.42` VP, `434–346` sweeps, `p = 0.0016`)**
+    - vs `Gen7-Ens7`: **`2,215/4,000` (`55.38%`, `+37.5 Elo`, `+0.63` VP, `523–308` sweeps)**
+    - vs `RN` v2: **`2,508/4,000` (`62.70%`, `+90.2 Elo`, `+1.79` VP, `724–216` sweeps)**
+    - vs Rust `P` V2: **`3,366/4,000` (`84.15%`, `+290.0 Elo`, `+5.13` VP, `1,398–32` sweeps -> `~2,238 Elo`)**
+- **Run `80` GRAND FINALE (`RN` v4 `Gen-11 BA-Ens5`, 8.04M pooled 224f rows + `Ens10` Super-Teacher -> SWA-4 `BA-Ens5` + `RN:fast:fast`):**
+  - Pooled Gens 8–11 (`8,039,964` pure 224f rows + `429,998` opening games), trained a **10-model Super-Teacher (`Ens10`, up to `768×320`)**, and Born-Again distilled into **`BA-Ens5`** (all 7/7 BA mid models won `swa=True`, best `val_bce 0.3634`, `auc 0.9147`, `hi_auc 0.9259`; best open `auc 0.7150`) and ultra-fast single net **`RN:fast:fast`** (`512×192` + `384×128`, `val_bce 0.3633`, `3.11 ms/decision`).
+  - Untouched **4,000-game Rust holdouts**:
+    - Fair vs 7-model `Gen10-BA-Ens7`: **`2,031/4,000` (`50.78%`, `+5.4 Elo`, `371–340` sweeps)** while **33% faster**!
+    - vs Rust `P` V2 (`B24×6`): **`3,364/4,000` (`84.10%`, `+289.4 Elo`, `+5.11` VP, `1,409–45` sweeps)**
+  - **Authoritative Python Evaluation of Bundled CLI Player `RN` (`nnue_mid_v4_ba_ens5.json.gz` [5.81 MB] + `nnue_open_v4_ba_ens5.json.gz` [2.36 MB] + `spsa_leaf_params_v2_hybrid.json`, `21.7 ms/decision`, `0.00e+00` adversarial hidden-info diff, 490/490 `pytest` passing):**
+    - **Held-out `dev` r103 (`n=400` each, mirrored seats, `runs/80-rust-nnue-v4-gen11/dev_r103_vs_*.json`):**
+      - **vs Python `P` V2 (`1924 Elo`):** **`339/400` (`84.75%`, CI `[80.9%, 87.9%]`, `+5.12` VP, seats `89%/80%`, `+297.8 Elo` -> `2,222 Elo`)** — matches 4,000-game Rust holdout (`84.10%`, `+5.11` VP) to `0.01` VP!
+      - **vs Run 73 `RN` v2 (`~2,141 Elo`):** **`268/400` (`67.00%`, CI `[62.2%, 71.4%]`, `+2.21` VP, seats `74%/60%`, `+123.0 Elo` -> `2,264 Elo`)**
+    - **Locked `final` r31 (`R/W/VP/F` `n=100`, `AB:2` `n=20`, `M:200` `n=20`) + `final` r32 (`F` `n=200`):**
+      - `R / W / VP`: **`100/100` each (`100.0%`, `+12.81 / +12.80 / +12.67` VP)** — PASS (Wilson LB `96.3%`)
+      - **`F` (`final` r31 `n=100`):** **`99/100` (`99.0%`, CI `[94.6%, 99.8%]`, `+8.26` VP, seats `100%/98%`, `0.975` weighted, `4/4` strict Wilson LB gates PASS)**
+      - **`F` (`final` r32 `n=200`):** **`199/200` (`99.5%`, CI `[97.2%, 99.9%]`, `+8.42` VP, seats `100%/99%`, `72.0` turns)**
+      - **Combined locked `final` vs `F` (`n=300`):** **`298/300` (`99.33%`, CI `[97.6%, 99.8%]`, `+8.36` VP — only 2 losses in 300 games!)**
+      - **`AB:2` (`n=20`):** **`20/20` (`100.0%`, `+8.70` VP, `69.4` turns, `100%/100%` seats)**
+      - **`M:200` (`n=20`):** **`20/20` (`100.0%`, `+11.45` VP, `70.3` turns, `100%/100%` seats)**
+  - **Verdict:** **New all-time overall champion (`RN` v4 `BA-Ens5`, `~2,222–2,265 Elo` transitive / `2,244 Elo` consensus; `+830 Elo` vs prior champ Run 55 `N:`, `+298 Elo` vs `P` V2, `+123 Elo` vs Run 73 `RN` v2)**, with compact `.json.gz` bundled weights (`8.2 MB` total) and `RN:fast:fast` (`3.11 ms/decision`, `1.1 MB` total) for ultra-fast play.
+
 ## Record a corrected result
 
 ```bash

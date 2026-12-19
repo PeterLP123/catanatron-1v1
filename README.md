@@ -29,7 +29,7 @@ For a fresh comparison, run both agents on the same engine revision and paired s
 
 All evaluations use the Colonist 1v1 preset (15 VP, balanced dice, friendly robber, discard limit 9) and enforce the repository's **hidden-information boundary** (zero access to opponent hand composition, hidden dev cards, hidden VPs, opponent 7-discard identities, or dev-deck order).
 
-![Elo progression across Runs 22–73](docs/assets/elo_over_experiments.png)
+![Elo progression across Runs 22–80](docs/assets/elo_over_experiments.png)
 
 | Agent | Mode | `R / W / VP` | `F` (Locked `final`) | `M:200` | `AB:2` | Elo (`F = 1500`) | Speed |
 |---|---|---:|---:|---:|---:|---:|---:|
@@ -40,9 +40,12 @@ All evaluations use the Colonist 1v1 preset (15 VP, balanced dice, friendly robb
 | Run 70 `P` + RCT Opening Net | Python beam + antisymmetric 5-fold opening value | `100/100/100%` | `92.7%` (`278/300`, `+6.58` VP) | `100%` (`20/20`) | `95%` (`19/20`) | `1941–1954` | `6.1 ms` |
 | Run 71 `RS` + RCT Opening Net | Rust `catan_rs` 300k-game SPSA beam + opening net | `100/100/100%` | `93.3%` (`280/300`, `+6.94` VP) | `100%` (`20/20`) | `95%` (`19/20`) | `1958–1998` | `1.5 ms` |
 | Run 72 `RN` v1 Rust NNUE | 100% Rust Gen-2 NNUE (`96`-feat single net) + SPSA | `100/100/100%` | `97.0%` (`291/300`, `+7.81` VP) | `100%` (`20/20`) | `100%` (`20/20`) | `2104–2123` | `1.31 ms` |
-| **Run 73 `RN` v2 Rust NNUE Ens5** *(overall champ)* | **100% Rust Gen-3 132-feat 5-model Mid+Open NNUE + SPSA** | **`100/100/100%`** | **`97.3%` (`292/300`, `+7.72` VP; `98.0%` r30)** | **`100%` (`20/20`)** | **`100%` (`20/20`)** | **`2125–2145`** | **`8.55 ms`** |
+| Run 73 `RN` v2 Rust NNUE Ens5 | 100% Rust Gen-3 132-feat 5-model Mid+Open NNUE + SPSA | `100/100/100%` | `97.3%` (`292/300`, `+7.72` VP) | `100%` (`20/20`) | `100%` (`20/20`) | `2125–2145` | `8.55 ms` |
+| Run 76 Gen-7 Rust NNUE Ens7 | SIMD Rust 176-feat 7-model (`512×256`+Aux, 4M rows) | — | — | — | — | `2206` *(4k vs P)* | `~12 ms` |
+| **Run 80 `RN` v4-Fast (`RN:fast:fast`)** | **SIMD Rust 224-feat single distilled (`512×192`, 8.04M rows)** | — | `10/10` *(smoke)* | — | — | **`~2220`** | **`3.11 ms`** |
+| **Run 80 `RN` v4 BA-Ens5 (`RN`, CHAMP)** | **SIMD Rust 224-feat SWA Born-Again 5-net (`Ens10`, 8.04M) + SPSA-v2 + `B24×6`** | **`100/100/100%`** | **`99.3%` (`298/300`, `+8.36` VP; `99.5%` r32)** | **`100%` (`20/20`)** | **`100%` (`20/20`)** | **`2222–2265`** | **`21.7 ms`** |
 
-*(Run 73 `RN` v2 beat Run 72 `RN` v1 **`2,181/4,000` (`54.52%`, `+31.5 Elo`, `511–330` sweeps, `p = 4.3e-10`)** and Rust `P` V2 **`3,110/4,000` (`77.75%`, `+217.3 Elo`, `1,192–82` sweeps)** on untouched 4,000-game Rust holdouts; in Python `dev` r102 (`n=400`) it scored **`296/400` (`74.0%`, `+3.76` VP, `106–10` sweeps)** vs `P` V2 and **`205/400` (`51.25%`)** vs `RN` v1, and swept `AB:2` `20/20` (`+7.90` VP) and `M:200` `20/20` (`+11.60` VP).)*
+*(Run 80 `RN` v4 `BA-Ens5` crushed Run 73 `RN` v2 **`268/400` (`67.0%`, `+123.0 Elo`, `+2.21` VP, seats `74%/60%`)** and Python `P` V2 **`339/400` (`84.8%`, `+297.8 Elo`, `+5.12` VP, seats `89%/80%`)** in held-out Python `dev` r103 (`n=400`), matching its 4,000-game Rust holdout vs `P` V2 (`3,364/4,000 = 84.10%`, `+5.11` VP, `1,409–45` sweeps) to `0.01` VP. On locked `final` r31/r32 it scored **`298/300` (`99.33%`, `+8.36` VP; only 2 losses in 300 games)** vs `F`, **`100/100`** vs `R/W/VP` (`4/4` strict Wilson LB gates), **`20/20` (`+8.70` VP)** vs `AB:2`, and **`20/20` (`+11.45` VP)** vs `M:200` — all at verified `0.00e+00` adversarial hidden-info diff. Use `RN:fast:fast` for 7× faster `3.11 ms/decision` play.)*
 
 See the 1-page [Elo progression PDF](docs/ELO_PROGRESSION.pdf), validated artifacts under [`docs/results/`](docs/results/README.md), and the full [results log](docs/RESULTS_LOG.md).
 
@@ -71,12 +74,12 @@ make test-1v1
 catanatron-play --colonist-1v1 --players=F,F --num=10
 ```
 
-For `RS` and `RN`, install Rust and Cargo, then build the optional
+For `RS`, `RN` and `RN:fast:fast`, install Rust and Cargo, then build the optional
 extension from the repository root. Repeat the install after changing Rust code.
 
 ```bash
 python -m pip install ./catan_rs
-catanatron-play --colonist-1v1 --players=RN,RS --num=1 --seed=42
+catanatron-play --colonist-1v1 --players=RN:fast:fast,RS --num=1 --seed=42
 python -m pytest -q tests/test_catan_rs_parity.py
 ```
 
@@ -157,8 +160,8 @@ Player specifications are accepted by `catanatron-play` and the evaluation scrip
 | `VP` | Immediate victory-point greedy baseline |
 | `F` | Hand-crafted value-function player |
 | `P` | Hidden-info-safe Colonist 1v1 planner (opening minimax + beam + public card counter) |
-| `RS` | Rust SPSA beam planner |
-| `RN` | Rust NNUE ensemble with SPSA beam search |
+| `RS` | Rust `catan_rs` 39-parameter SPSA beam planner |
+| `RN` | Rust `catan_rs` 224-feature SWA Born-Again 5-net NNUE + Adam-SPSA v2 + `Beam 24×6` (`RN:fast:fast` for 3.1 ms single net) |
 | `G:N` | Greedy player using `N` playouts per action |
 | `M:N` | Monte Carlo tree search with `N` simulations |
 | `AB:D` | Alpha-beta search to depth `D` |

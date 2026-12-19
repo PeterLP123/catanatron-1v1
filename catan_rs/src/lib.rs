@@ -618,7 +618,7 @@ impl RustGame {
     }
 
     /// Choose action using HybridEval (SPSA params + optional midgame/opening NNUE or ensemble
-    /// + optional NNUE discard, public-belief robber, and 2-ply expectimax).
+    /// + optional NNUE discard, public-belief robber, smart tactics, and 2-ply expectimax).
     #[pyo3(signature = (
         params,
         open_params=None,
@@ -635,6 +635,13 @@ impl RustGame {
         exp_blend=0.5,
         use_nnue_discard=false,
         use_belief_robber=false,
+        use_smart_tactics=false,
+        steal_bonus=1.35,
+        preroll_knight_thresh=0.8,
+        opening_k_extra=0,
+        eval_opening_roads=false,
+        opening_roads_p3=false,
+        tactical_endturn_fix=false,
     ))]
     #[allow(clippy::too_many_arguments)]
     pub fn choose_hybrid_move<'py>(
@@ -655,6 +662,13 @@ impl RustGame {
         exp_blend: f32,
         use_nnue_discard: bool,
         use_belief_robber: bool,
+        use_smart_tactics: bool,
+        steal_bonus: f32,
+        preroll_knight_thresh: f32,
+        opening_k_extra: usize,
+        eval_opening_roads: bool,
+        opening_roads_p3: bool,
+        tactical_endturn_fix: bool,
     ) -> PyResult<Bound<'py, PyTuple>> {
         let lp = LeafParams::from_slice(&params)
             .ok_or_else(|| PyValueError::new_err("Expected 39 params floats"))?;
@@ -692,6 +706,13 @@ impl RustGame {
             open_nnue_weight,
             use_nnue_discard,
             use_belief_robber,
+            use_smart_tactics,
+            steal_bonus,
+            preroll_knight_thresh,
+            opening_k_extra,
+            eval_opening_roads,
+            opening_roads_p3,
+            tactical_endturn_fix,
         };
         let a = if exp_topk > 1 {
             choose_hybrid_expectimax_action(
@@ -746,7 +767,7 @@ pub struct RustNnue {
 #[pymethods]
 impl RustNnue {
     #[new]
-    #[pyo3(signature = (h1, h2, w1, b1, w2, b2, w3, b3, w_skip=None))]
+    #[pyo3(signature = (h1, h2, w1, b1, w2, b2, w3, b3, w_skip=None, activation=0, b3_phases=None))]
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         h1: usize,
@@ -758,9 +779,23 @@ impl RustNnue {
         w3: Vec<f32>,
         b3: f32,
         w_skip: Option<Vec<f32>>,
+        activation: u8,
+        b3_phases: Option<Vec<f32>>,
     ) -> PyResult<Self> {
-        let inner = NnueNet::new(h1, h2, w1, b1, w2, b2, w3, b3, w_skip.unwrap_or_default())
-            .map_err(PyValueError::new_err)?;
+        let inner = NnueNet::new(
+            h1,
+            h2,
+            w1,
+            b1,
+            w2,
+            b2,
+            w3,
+            b3,
+            w_skip.unwrap_or_default(),
+            activation,
+            b3_phases,
+        )
+        .map_err(PyValueError::new_err)?;
         Ok(Self { inner })
     }
 
@@ -778,6 +813,16 @@ impl RustNnue {
     #[getter]
     pub fn num_features(&self) -> usize {
         self.inner.in_dim
+    }
+
+    #[getter]
+    pub fn activation(&self) -> u8 {
+        self.inner.activation
+    }
+
+    #[getter]
+    pub fn num_heads(&self) -> usize {
+        self.inner.num_heads
     }
 }
 
@@ -1281,6 +1326,13 @@ fn slice_to_le_bytes_u16(v: &[u16]) -> Vec<u8> {
     samples_per_game=10,
     use_nnue_discard=false,
     use_belief_robber=false,
+    use_smart_tactics=false,
+    steal_bonus=1.35,
+    preroll_knight_thresh=0.8,
+    opening_k_extra=0,
+    eval_opening_roads=false,
+    opening_roads_p3=false,
+    tactical_endturn_fix=false,
 ))]
 #[allow(clippy::too_many_arguments)]
 pub fn collect_selfplay_data<'py>(
@@ -1302,6 +1354,13 @@ pub fn collect_selfplay_data<'py>(
     samples_per_game: usize,
     use_nnue_discard: bool,
     use_belief_robber: bool,
+    use_smart_tactics: bool,
+    steal_bonus: f32,
+    preroll_knight_thresh: f32,
+    opening_k_extra: usize,
+    eval_opening_roads: bool,
+    opening_roads_p3: bool,
+    tactical_endturn_fix: bool,
 ) -> PyResult<Bound<'py, PyDict>> {
     let lp = LeafParams::from_slice(&params)
         .ok_or_else(|| PyValueError::new_err("Expected 39 params floats"))?;
@@ -1313,7 +1372,7 @@ pub fn collect_selfplay_data<'py>(
     let mid_vec = extract_nnue_list(mid_nnue)?;
     let open_vec = extract_nnue_list(open_nnue)?;
 
-    let (feats, yw, yvd, gids, turns, elapsed) = py.allow_threads(move || {
+    let (feats, yw, yvd, vs, yaux, gids, turns, elapsed) = py.allow_threads(move || {
         let t0 = Instant::now();
         let eval = HybridEval {
             params: &lp,
@@ -1326,6 +1385,13 @@ pub fn collect_selfplay_data<'py>(
             open_nnue_weight,
             use_nnue_discard,
             use_belief_robber,
+            use_smart_tactics,
+            steal_bonus,
+            preroll_knight_thresh,
+            opening_k_extra,
+            eval_opening_roads,
+            opening_roads_p3,
+            tactical_endturn_fix,
         };
         let chunks: Vec<_> = (0..num_games)
             .into_par_iter()
@@ -1346,16 +1412,20 @@ pub fn collect_selfplay_data<'py>(
         let mut feats = Vec::with_capacity(total_rows * NNUE_FEATURES);
         let mut yw = Vec::with_capacity(total_rows);
         let mut yvd = Vec::with_capacity(total_rows);
+        let mut vs = Vec::with_capacity(total_rows);
+        let mut yaux = Vec::with_capacity(total_rows * 4);
         let mut gids = Vec::with_capacity(total_rows);
         let mut turns = Vec::with_capacity(total_rows);
         for c in chunks {
             feats.extend_from_slice(&c.features);
             yw.extend_from_slice(&c.y_win);
             yvd.extend_from_slice(&c.y_vp_diff);
+            vs.extend_from_slice(&c.v_search);
+            yaux.extend_from_slice(&c.y_aux);
             gids.extend_from_slice(&c.game_ids);
             turns.extend_from_slice(&c.turns);
         }
-        (feats, yw, yvd, gids, turns, t0.elapsed().as_secs_f64())
+        (feats, yw, yvd, vs, yaux, gids, turns, t0.elapsed().as_secs_f64())
     });
 
     let d = PyDict::new(py);
@@ -1364,13 +1434,15 @@ pub fn collect_selfplay_data<'py>(
     d.set_item("features_bytes", PyBytes::new(py, &slice_to_le_bytes_f32(&feats)))?;
     d.set_item("y_win_bytes", PyBytes::new(py, &slice_to_le_bytes_f32(&yw)))?;
     d.set_item("y_vp_diff_bytes", PyBytes::new(py, &slice_to_le_bytes_f32(&yvd)))?;
+    d.set_item("v_search_bytes", PyBytes::new(py, &slice_to_le_bytes_f32(&vs)))?;
+    d.set_item("y_aux_bytes", PyBytes::new(py, &slice_to_le_bytes_f32(&yaux)))?;
     d.set_item("game_ids_bytes", PyBytes::new(py, &slice_to_le_bytes_u32(&gids)))?;
     d.set_item("turns_bytes", PyBytes::new(py, &slice_to_le_bytes_u16(&turns)))?;
     d.set_item("elapsed_sec", elapsed)?;
     Ok(d)
 }
 
-/// Parallel `rayon` RCT opening data collector (randomized top-K initial placements + strong midgame).
+/// Parallel `rayon` RCT/mixed-on-policy opening data collector.
 #[pyfunction]
 #[pyo3(signature = (
     params,
@@ -1385,6 +1457,17 @@ pub fn collect_selfplay_data<'py>(
     top_k_open=8,
     use_nnue_discard=false,
     use_belief_robber=false,
+    open_nnue=None,
+    open_spsa_weight=1.0,
+    open_nnue_weight=0.0,
+    onpolicy_prob=0.0,
+    use_smart_tactics=false,
+    steal_bonus=1.35,
+    preroll_knight_thresh=0.8,
+    opening_k_extra=0,
+    eval_opening_roads=false,
+    opening_roads_p3=false,
+    tactical_endturn_fix=false,
 ))]
 #[allow(clippy::too_many_arguments)]
 pub fn collect_opening_rct_data<'py>(
@@ -1401,6 +1484,17 @@ pub fn collect_opening_rct_data<'py>(
     top_k_open: usize,
     use_nnue_discard: bool,
     use_belief_robber: bool,
+    open_nnue: Option<&Bound<'_, PyAny>>,
+    open_spsa_weight: f32,
+    open_nnue_weight: f32,
+    onpolicy_prob: f32,
+    use_smart_tactics: bool,
+    steal_bonus: f32,
+    preroll_knight_thresh: f32,
+    opening_k_extra: usize,
+    eval_opening_roads: bool,
+    opening_roads_p3: bool,
+    tactical_endturn_fix: bool,
 ) -> PyResult<Bound<'py, PyDict>> {
     let lp = LeafParams::from_slice(&params)
         .ok_or_else(|| PyValueError::new_err("Expected 39 params floats"))?;
@@ -1410,6 +1504,7 @@ pub fn collect_opening_rct_data<'py>(
         None => lp,
     };
     let mid_vec = extract_nnue_list(mid_nnue)?;
+    let open_vec = extract_nnue_list(open_nnue)?;
 
     let (feats, yw, yvd, gids, elapsed) = py.allow_threads(move || {
         let t0 = Instant::now();
@@ -1417,13 +1512,20 @@ pub fn collect_opening_rct_data<'py>(
             params: &lp,
             open_params: &op,
             mid_nnues: &mid_vec,
-            open_nnues: &[],
+            open_nnues: &open_vec,
             spsa_weight,
             nnue_weight,
-            open_spsa_weight: 1.0,
-            open_nnue_weight: 0.0,
+            open_spsa_weight,
+            open_nnue_weight,
             use_nnue_discard,
             use_belief_robber,
+            use_smart_tactics,
+            steal_bonus,
+            preroll_knight_thresh,
+            opening_k_extra,
+            eval_opening_roads,
+            opening_roads_p3,
+            tactical_endturn_fix,
         };
         let chunks: Vec<_> = (0..num_games)
             .into_par_iter()
@@ -1435,6 +1537,7 @@ pub fn collect_opening_rct_data<'py>(
                     beam_width,
                     max_depth,
                     top_k_open,
+                    onpolicy_prob,
                 )
             })
             .collect();
@@ -1493,6 +1596,24 @@ pub fn collect_opening_rct_data<'py>(
     cand_belief_robber=false,
     opp_nnue_discard=false,
     opp_belief_robber=false,
+    cand_beam_width=None,
+    cand_max_depth=None,
+    opp_beam_width=None,
+    opp_max_depth=None,
+    cand_smart_tactics=false,
+    opp_smart_tactics=false,
+    cand_steal_bonus=1.35,
+    opp_steal_bonus=1.35,
+    cand_preroll_knight_thresh=0.8,
+    opp_preroll_knight_thresh=0.8,
+    cand_opening_k_extra=0,
+    opp_opening_k_extra=0,
+    cand_eval_opening_roads=false,
+    opp_eval_opening_roads=false,
+    cand_opening_roads_p3=false,
+    opp_opening_roads_p3=false,
+    cand_tactical_endturn_fix=false,
+    opp_tactical_endturn_fix=false,
 ))]
 #[allow(clippy::too_many_arguments)]
 pub fn eval_hybrid_vs_hybrid<'py>(
@@ -1524,6 +1645,24 @@ pub fn eval_hybrid_vs_hybrid<'py>(
     cand_belief_robber: bool,
     opp_nnue_discard: bool,
     opp_belief_robber: bool,
+    cand_beam_width: Option<usize>,
+    cand_max_depth: Option<usize>,
+    opp_beam_width: Option<usize>,
+    opp_max_depth: Option<usize>,
+    cand_smart_tactics: bool,
+    opp_smart_tactics: bool,
+    cand_steal_bonus: f32,
+    opp_steal_bonus: f32,
+    cand_preroll_knight_thresh: f32,
+    opp_preroll_knight_thresh: f32,
+    cand_opening_k_extra: usize,
+    opp_opening_k_extra: usize,
+    cand_eval_opening_roads: bool,
+    opp_eval_opening_roads: bool,
+    cand_opening_roads_p3: bool,
+    opp_opening_roads_p3: bool,
+    cand_tactical_endturn_fix: bool,
+    opp_tactical_endturn_fix: bool,
 ) -> PyResult<Bound<'py, PyDict>> {
     let cp = LeafParams::from_slice(&cand_params)
         .ok_or_else(|| PyValueError::new_err("Expected 39 cand_params floats"))?;
@@ -1543,6 +1682,10 @@ pub fn eval_hybrid_vs_hybrid<'py>(
     let c_open = extract_nnue_list(cand_open_nnue)?;
     let o_mid = extract_nnue_list(opp_mid_nnue)?;
     let o_open = extract_nnue_list(opp_open_nnue)?;
+    let cbw = cand_beam_width.unwrap_or(beam_width);
+    let cmd = cand_max_depth.unwrap_or(max_depth);
+    let obw = opp_beam_width.unwrap_or(beam_width);
+    let omd = opp_max_depth.unwrap_or(max_depth);
 
     let (w0, w1, pw, ps, pl, vp_sum, elapsed) = py.allow_threads(move || {
         let t0 = Instant::now();
@@ -1557,6 +1700,13 @@ pub fn eval_hybrid_vs_hybrid<'py>(
             open_nnue_weight: cand_open_nnue_w,
             use_nnue_discard: cand_nnue_discard,
             use_belief_robber: cand_belief_robber,
+            use_smart_tactics: cand_smart_tactics,
+            steal_bonus: cand_steal_bonus,
+            preroll_knight_thresh: cand_preroll_knight_thresh,
+            opening_k_extra: cand_opening_k_extra,
+            eval_opening_roads: cand_eval_opening_roads,
+            opening_roads_p3: cand_opening_roads_p3,
+            tactical_endturn_fix: cand_tactical_endturn_fix,
         };
         let opp = HybridEval {
             params: &op,
@@ -1569,6 +1719,13 @@ pub fn eval_hybrid_vs_hybrid<'py>(
             open_nnue_weight: opp_open_nnue_w,
             use_nnue_discard: opp_nnue_discard,
             use_belief_robber: opp_belief_robber,
+            use_smart_tactics: opp_smart_tactics,
+            steal_bonus: opp_steal_bonus,
+            preroll_knight_thresh: opp_preroll_knight_thresh,
+            opening_k_extra: opp_opening_k_extra,
+            eval_opening_roads: opp_eval_opening_roads,
+            opening_roads_p3: opp_opening_roads_p3,
+            tactical_endturn_fix: opp_tactical_endturn_fix,
         };
         let res: Vec<(u8, u8, i32, i32)> = (0..num_pairs)
             .into_par_iter()
@@ -1577,8 +1734,10 @@ pub fn eval_hybrid_vs_hybrid<'py>(
                     seed + (i as u64) * 97,
                     &cand,
                     &opp,
-                    beam_width,
-                    max_depth,
+                    cbw,
+                    cmd,
+                    obw,
+                    omd,
                     cand_exp_topk,
                     cand_exp_margin,
                     cand_exp_blend,

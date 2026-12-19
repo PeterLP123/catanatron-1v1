@@ -39,3 +39,4 @@ logs/
 events.out.tfevents.*
 .gstack/
 catan_rs/target/
+captures/
