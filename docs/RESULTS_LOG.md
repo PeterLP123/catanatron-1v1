@@ -857,6 +857,16 @@ Run `81` (**Post-Fix Engine Verification on commit `907c74a`**) re-benchmarked b
   - **`RN` vs `RN:fast:fast`:** **`103/200` (`51.5%`, CI `[44.6%, 58.3%]`, `+0.36` VP, seats `54%/49%`, `+10.4 Elo`)**
 - **Verdict:** Post-fix engine parity and Road Building legality fixes fully preserve `RN` v4's dominance (`98–99%` vs `F`, `20/20` vs `AB:2` and `M:200`, `+131 Elo` over Run 73 `RN` v2, and `+236 Elo` over `P` V2 on paired post-fix seeds) with both `RN` and `RN:fast:fast` now published as validated compact artifacts under `docs/results/`.
 
+Run `82` (**2-Ply Expectimax & Tactical Search A/B on Post-Fix Engine**) fixed four bugs in `catan_rs/src/nnue.rs`'s `exact_opponent_expectimax_hybrid` / `choose_hybrid_expectimax_action` (strictly wiping `devs_in_hand[opp]`, `devs_owned_at_start[opp]`, and avoiding `dev_deck` reads for `0.00e+00` hidden-info invariance; keeping `is_end_of_turn=true` so NNUE feature `f[6]` stays in-distribution; calibrated `±CHANCE_WIN_UTILITY` terminal bounds; aligned `BuyDevCard`/`PlayKnight`/`PlayMonopoly` stochastic root scoring; and fast 1-net opponent reply selection) and ran controlled Rust A/B evaluations (`runs/82-expectimax-search/`):
+- **Initial `RN:fast:fast` screen (`n=1,000` mirrored games each):**
+  - `smart_tactics=True`: `502/1,000` (`50.20%`, `+1.4 Elo`, `2–0` sweeps) — neutral, left off.
+  - `opening_k_extra=4`: `502/1,000` (`50.20%`, `+1.4 Elo`, `21–19` sweeps) — neutral, left off.
+  - Expectimax sweep vs `RN:fast:fast`: `Exp(k=3, m=3.0, b=0.35)` = `+9.0 Elo`, **`Exp(k=3, m=3.0, b=0.50)` = `519/1,000` (`+13.2 Elo`, `83–64` sweeps)**, `Exp(k=4, m=4.5, b=0.50)` = `+8.3 Elo`, `Exp(k=4, m=6.0, b=0.65)` = `+3.5 Elo`.
+- **Untouched paired confirmations (`runs/82-expectimax-search/confirm_n4000.json`):**
+  - **`RN:fast:fast` + `Exp(k=3, m=3.0, b=0.50)` (`n=4,000`):** **`2,047/4,000` (`51.18%`, `+8.2 Elo`, `+0.17` VP, `285–238` sweeps, `z = +2.06`, `p = 0.0399`)** — confirmed significant (`2,566/5,000 = 51.32%`, `+9.2 Elo`, `368–302` sweeps, `z = +2.55`, `p = 0.011` combined with screen; `~2.4×` slower). `m=2.0` was flat (`1,998/4,000`, `-0.3 Elo`).
+  - **Full `RN` (`BA-Ens5`) + `Exp(k=3, m=3.0, b=0.50)` (`n=2,000`):** **`984/2,000` (`49.20%`, `-5.6 Elo`, `-0.03` VP, `118–134` sweeps, `z = -1.01`, `p = 0.31`)** — **rejected as default** for `BA-Ens5` (the 5-net ensemble's strategic evaluation is sharper than noisy 1-turn belief-hand rollouts).
+- **Verdict:** Expectimax stays **opt-in (`exp_topk=0` default)** on `RustNnuePlannerPlayer` (useful as an opt-in `+8–9 Elo` boost for single-net `RN:fast:fast` with verified hidden-info invariance, while `RN` `BA-Ens5` remains unchanged). Pushing `BA-Ens5` significantly higher will require a post-fix Gen-12 self-play / training cycle rather than 1-turn belief expectimax on Run 80 weights.
+
 ## Record a corrected result
 
 ```bash

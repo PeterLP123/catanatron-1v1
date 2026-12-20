@@ -191,6 +191,9 @@ class RustNnuePlannerPlayer(Player):
         preroll_knight_thresh: float = 0.7552,
         eval_opening_roads: bool = True,
         tactical_endturn_fix: bool = True,
+        exp_topk: int = 0,
+        exp_margin: float = 3.0,
+        exp_blend: float = 0.5,
     ) -> None:
         super().__init__(color)
         _require_rust_extension("RN")
@@ -240,6 +243,9 @@ class RustNnuePlannerPlayer(Player):
             if isinstance(tactical_endturn_fix, str)
             else bool(tactical_endturn_fix)
         )
+        self.exp_topk = max(0, int(exp_topk))
+        self.exp_margin = float(exp_margin)
+        self.exp_blend = float(exp_blend)
 
     def __getstate__(self):
         state = self.__dict__.copy()
@@ -272,6 +278,9 @@ class RustNnuePlannerPlayer(Player):
             open_nnue_weight=self.open_nnue_weight,
             beam_width=self.beam_width,
             max_depth=self.max_depth,
+            exp_topk=self.exp_topk,
+            exp_margin=self.exp_margin,
+            exp_blend=self.exp_blend,
             steal_bonus=self.steal_bonus,
             preroll_knight_thresh=self.preroll_knight_thresh,
             eval_opening_roads=self.eval_opening_roads,

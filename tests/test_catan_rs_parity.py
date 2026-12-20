@@ -368,6 +368,19 @@ def test_rust_nnue_cli_player_completes_game_and_is_hidden_info_invariant():
     assert r0.extract_nnue_features(red_idx, True) == r1.extract_nnue_features(red_idx, True)
     assert p0.decide(g0, list(g0.playable_actions)) == p0.decide(g1, list(g1.playable_actions))
 
+    # Opt-in 2-ply expectimax must also be strictly invariant to hidden opponent state.
+    p_exp = RustNnuePlannerPlayer(
+        Color.RED,
+        mid_nnue_path="fast",
+        open_nnue_path="fast",
+        exp_topk=3,
+        exp_margin=3.0,
+        exp_blend=0.5,
+    )
+    assert p_exp.decide(g0, list(g0.playable_actions)) == p_exp.decide(
+        g1, list(g1.playable_actions)
+    )
+
 
 @pytest.mark.parametrize("pre_roll", [False, True])
 @pytest.mark.parametrize("spec", ["RN", "RN:fast:fast", "RS"])

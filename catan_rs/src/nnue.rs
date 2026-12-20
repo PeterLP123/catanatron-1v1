@@ -2341,9 +2341,10 @@ fn public_belief_state_for_expectimax(state: &ColonistState, viewer: usize) -> C
         }
     }
     sim.hands[opp] = opp_hand;
-    let opp_dtot = sim.dev_in_hand_total(opp);
+    // Strictly hidden-info safe: never peek at opponent's hidden dev cards, owned-at-start flags,
+    // hidden VPs, or dev-deck order.
     sim.devs_in_hand[opp] = [0; 5];
-    sim.devs_in_hand[opp][DEV_KNIGHT] = opp_dtot;
+    sim.devs_owned_at_start[opp] = [false; 4];
     sim.actual_vp[opp] = sim.visible_vp[opp];
     sim
 }
@@ -2365,6 +2366,13 @@ fn exact_opponent_expectimax_hybrid(
             probs[i] = (weights[i] / wsum) as f32;
         }
     }
+    // Use at most 1 midgame net for fast opponent reply selection, then score the post-reply
+    // state with the full ensemble for maximum accuracy per millisecond.
+    let fast_opp_eval = HybridEval {
+        mid_nnues: &eval.mid_nnues[..eval.mid_nnues.len().min(1)],
+        open_nnues: &eval.open_nnues[..eval.open_nnues.len().min(1)],
+        ..*eval
+    };
     let mut ev = 0.0f32;
     let mut dummy_rng = FastRng::new(777);
 
@@ -2386,7 +2394,7 @@ fn exact_opponent_expectimax_hybrid(
         );
         let mut guard = 0u8;
         while st.winner == NO_IDX && st.prompt != Prompt::PlayTurn && guard < 12 {
-            let act = choose_hybrid_action(&st, opp_beam, opp_depth, eval);
+            let act = choose_hybrid_action(&st, opp_beam, opp_depth, &fast_opp_eval);
             apply_action(&mut st, act, &mut dummy_rng);
             guard += 1;
         }
@@ -2396,20 +2404,55 @@ fn exact_opponent_expectimax_hybrid(
             && st.prompt == Prompt::PlayTurn
             && opp_steps < 4
         {
-            let act = choose_hybrid_action(&st, opp_beam, opp_depth, eval);
-            if matches!(
-                act,
-                Action::EndTurn | Action::BuyDevCard | Action::PlayKnight | Action::PlayMonopoly(_)
-            ) {
-                if act == Action::EndTurn {
+            let act = choose_hybrid_action(&st, opp_beam, opp_depth, &fast_opp_eval);
+            match act {
+                Action::EndTurn => {
                     apply_action(&mut st, Action::EndTurn, &mut dummy_rng);
+                    break;
                 }
-                break;
+                Action::BuyDevCard => {
+                    // Simulate BuyDevCard without reading hidden dev_deck order.
+                    if st.dev_deck_len > 0
+                        && st.hands[opp][SHEEP] >= 1
+                        && st.hands[opp][WHEAT] >= 1
+                        && st.hands[opp][ORE] >= 1
+                    {
+                        st.hands[opp][SHEEP] -= 1;
+                        st.hands[opp][WHEAT] -= 1;
+                        st.hands[opp][ORE] -= 1;
+                        st.bank[SHEEP] += 1;
+                        st.bank[WHEAT] += 1;
+                        st.bank[ORE] += 1;
+                        st.dev_deck_len -= 1;
+                        st.devs_in_hand[opp][DEV_KNIGHT] += 1;
+                        st.belief.sub_known(opp, SHEEP, 1);
+                        st.belief.sub_known(opp, WHEAT, 1);
+                        st.belief.sub_known(opp, ORE, 1);
+                    }
+                    apply_action(&mut st, Action::EndTurn, &mut dummy_rng);
+                    break;
+                }
+                Action::PlayKnight | Action::PlayMonopoly(_) => {
+                    apply_action(&mut st, Action::EndTurn, &mut dummy_rng);
+                    break;
+                }
+                _ => {
+                    apply_action(&mut st, act, &mut dummy_rng);
+                    opp_steps += 1;
+                }
             }
-            apply_action(&mut st, act, &mut dummy_rng);
-            opp_steps += 1;
         }
-        let v = eval.eval_leaf(&st, viewer, false, None);
+        if st.winner == NO_IDX && st.current_player as usize == opp && !st.is_road_building {
+            apply_action(&mut st, Action::EndTurn, &mut dummy_rng);
+        }
+        let v = if st.winner as usize == opp || st.actual_vp[opp] >= st.vps_to_win {
+            -CHANCE_WIN_UTILITY
+        } else if st.winner as usize == viewer || st.actual_vp[viewer] >= st.vps_to_win {
+            CHANCE_WIN_UTILITY
+        } else {
+            // Keep `is_end_of_turn = true` so NNUE feature f[6] stays 100% in-distribution.
+            eval.eval_leaf(&st, viewer, true, None)
+        };
         ev += prob * v;
     }
     ev
@@ -2437,24 +2480,68 @@ pub fn choose_hybrid_expectimax_action(
     let p = state.current_player as usize;
     let cands = collect_hybrid_top_k_plans(state, beam_width, max_depth, eval, top_k);
     if cands.len() <= 1 || cands[0].0 >= TERMINAL_WIN_SCORE * 0.5 {
-        return cands.first().map(|c| c.1).unwrap_or(Action::EndTurn);
+        return cands
+            .first()
+            .map(|c| c.1)
+            .unwrap_or_else(|| choose_hybrid_action(state, beam_width, max_depth, eval));
     }
     if cands[0].0 - cands[1].0 > close_margin {
         return cands[0].1;
     }
 
+    let cached_p7 = Some(state.dice.seven_probability(1 - p) as f32);
+    let mut base_exp_cache: Option<(f32, f32)> = None;
+    let mut get_base_exp = || -> (f32, f32) {
+        if let Some(pair) = base_exp_cache {
+            return pair;
+        }
+        let mut rng = FastRng::new(1);
+        let mut base_end = *state;
+        apply_action(&mut base_end, Action::EndTurn, &mut rng);
+        let base_stat = eval.eval_leaf(&base_end, p, true, cached_p7);
+        let base_exp = exact_opponent_expectimax_hybrid(&base_end, p, eval, opp_beam, opp_depth);
+        base_exp_cache = Some((base_stat, base_exp));
+        (base_stat, base_exp)
+    };
+
     let mut best_a = cands[0].1;
-    let mut best_score = -1e9f32;
+    let mut best_score = f32::NEG_INFINITY;
     for &(static_v, first_a, ref end_st, is_stoch) in &cands {
         if cands[0].0 - static_v > close_margin {
             continue;
         }
-        let score = if is_stoch {
-            static_v
+        let exp_v = if !is_stoch {
+            exact_opponent_expectimax_hybrid(end_st, p, eval, opp_beam, opp_depth)
+        } else if first_a == Action::BuyDevCard
+            && end_st.dev_deck_len > 0
+            && end_st.hands[p][SHEEP] >= 1
+            && end_st.hands[p][WHEAT] >= 1
+            && end_st.hands[p][ORE] >= 1
+        {
+            // Opponent's next turn does not depend on which hidden dev card we just drew.
+            let mut buy_end = *end_st;
+            buy_end.hands[p][SHEEP] -= 1;
+            buy_end.hands[p][WHEAT] -= 1;
+            buy_end.hands[p][ORE] -= 1;
+            buy_end.bank[SHEEP] += 1;
+            buy_end.bank[WHEAT] += 1;
+            buy_end.bank[ORE] += 1;
+            buy_end.dev_deck_len -= 1;
+            buy_end.belief.sub_known(p, SHEEP, 1);
+            buy_end.belief.sub_known(p, WHEAT, 1);
+            buy_end.belief.sub_known(p, ORE, 1);
+            let mut buy_rng = FastRng::new(1);
+            apply_action(&mut buy_end, Action::EndTurn, &mut buy_rng);
+            let buy_no_card_stat = eval.eval_leaf(&buy_end, p, true, cached_p7);
+            let buy_no_card_exp =
+                exact_opponent_expectimax_hybrid(&buy_end, p, eval, opp_beam, opp_depth);
+            buy_no_card_exp + (static_v - buy_no_card_stat)
         } else {
-            let exp_v = exact_opponent_expectimax_hybrid(end_st, p, eval, opp_beam, opp_depth);
-            (1.0 - exp_blend) * static_v + exp_blend * exp_v
+            // Keep PlayKnight / PlayMonopoly calibrated on the same scale as expectimax plans.
+            let (base_stat, base_exp) = get_base_exp();
+            base_exp + (static_v - base_stat)
         };
+        let score = (1.0 - exp_blend) * static_v + exp_blend * exp_v;
         if score > best_score {
             best_score = score;
             best_a = first_a;
